@@ -129,6 +129,13 @@ class SpmdCompiledDistMuon(DistMuon):
                 f"{len(self._bucket_plans)} buckets are not rank-symmetric "
                 "and run eagerly"
             )
+            # The eager runtime picks pipeline slots by position among the plans
+            # it runs (only the eager ones here); DistMuon reserved them by
+            # position among all buckets, so an eager bucket could land in a
+            # slot sized for another bucket.
+            self._redistribution_runtime.reserve_buffers(
+                self._eager_plans, local_tensor_spec=self._local_tensor_spec
+            )
         size = max_buckets_per_program or max(len(self._captured_plans), 1)
         if size < 1:
             raise ValueError(f"max_buckets_per_program must be >= 1, got {size}")
