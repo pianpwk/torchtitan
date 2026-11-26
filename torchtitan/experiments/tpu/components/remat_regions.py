@@ -38,6 +38,9 @@ MOE_ROE_ROUTING = "moe.roe_routing"
 # Expert-parallel activation dispatch outputs (Ring-of-Experts all-gather and
 # ragged_all_to_all dispatch).
 MOE_EP_DISPATCH = "moe.ep_dispatch"
+# The Ring-of-Experts combine output (the EP reduce-scatter result): saving it
+# drops the combine and its reduce-scatter from the backward recompute.
+MOE_EP_COMBINE = "moe.ep_combine"
 # Each layer's FFN down-projection output (the w2 matmul), which the post-FFN
 # norm backward reads; saving it avoids recomputing that matmul.
 FEED_FORWARD_W2 = "feed_forward.w2"

@@ -34,9 +34,11 @@ from torchtitan.experiments.graph_trainer.registry import register_memory_policy
 from torchtitan.experiments.tpu.graph_trainer.tpu_host_offload import (
     offload_scan_activations,
 )
+from torchtitan.experiments.tpu.graph_trainer.collectives import is_reduce_scatter
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INNER_ATTENTION,
     FEED_FORWARD_W2,
+    MOE_EP_COMBINE,
     MOE_EP_DISPATCH,
     MOE_ROE_ROUTING,
     MOE_ROUTING,
@@ -342,6 +344,22 @@ def select_gated_delta(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
 
 
 GATED_DELTA_REGION = SaveRegion(name="gated_delta", select=select_gated_delta)
+def select_ep_combine(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
+    """Return the Ring-of-Experts combine reduce-scatter outputs.
+
+    The backward reads the combine output only through the norm after it
+    (``routed_norm`` in K3's LatentMoE). Saving it removes the combine's
+    gather-reduce and EP reduce-scatter from the recompute, and the backward's
+    transposed all-gather no longer waits for them.
+    """
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if _in_remat_region(node, MOE_EP_COMBINE) and is_reduce_scatter(node)
+    ]
+
+
+EP_COMBINE_REGION = SaveRegion(name=MOE_EP_COMBINE, select=select_ep_combine)
 
 SAVE_REGIONS: dict[str, SaveRegion] = {
     region.name: region
@@ -352,6 +370,7 @@ SAVE_REGIONS: dict[str, SaveRegion] = {
         EP_DISPATCH_REGION,
         ROE_ROUTING_REGION,
         GATED_DELTA_REGION,
+        EP_COMBINE_REGION,
     )
 }
 
@@ -362,8 +381,19 @@ def _full_and_offload_memory_policy_pass(
     *,
     config: "GraphTrainer.Config",
 ) -> torch.fx.GraphModule:
-    """Full recompute plus CPU offload of saved layer boundaries."""
-    _full_memory_policy_pass(gm, config=config)
+    """Full recompute plus CPU offload of saved layer boundaries.
+
+    The ``compile.save_regions`` values, if any, are saved too and offloaded
+    with the layer boundaries (``tpu_selective_and_offload`` keeps its saves
+    in HBM instead).
+    """
+    if config.compile.save_regions:
+        regions = resolve_save_regions(
+            config.compile.save_regions, {}, "full_and_offload"
+        )
+        full_remat_with_saves(gm, config, select_saves(gm, regions, {}))
+    else:
+        _full_memory_policy_pass(gm, config=config)
     tag_all_offloadable_activations(
         gm,
         cpu_budget_gb=config.compile.cpu_offload_budget_gb,

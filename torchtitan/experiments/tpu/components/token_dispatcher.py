@@ -57,6 +57,7 @@ from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
 from torchtitan.experiments.tpu.kernels.route_score import route_score_grad
 from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
+    MOE_EP_COMBINE,
     MOE_EP_DISPATCH,
     MOE_ROE_ROUTING,
     MOE_ROUTING,
@@ -1458,7 +1459,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       partial_GD = self._apply_overflow_tail(partial_GD, metadata)
       # With `roe_3d_tokens`, `partial_GD` is `[G, D // 128, 128]`: reduce-
       # scatter it in that layout and reshape only this rank's tokens back.
-      out_TD = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
+      with annotate_region(MOE_EP_COMBINE):
+        out_TD = _EpReduceScatter.apply(partial_GD, self.ep_mesh, pg)
       return out_TD.reshape(x_TD.shape)
 
   @annotate_fn({"EP": "dispatch"})
