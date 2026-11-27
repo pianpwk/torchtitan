@@ -1015,12 +1015,19 @@ def ragged_segment_reduce_tc(
 
   def _kernel(*args):
     if has_weights:
-      (blocks_ref, tok_hbm_ref, w_hbm_ref, y_hbm_ref, o_hbm_ref, win_ref,
-       out_ref, tok_smem_ref, w_smem_ref, win_sem, out_sem, slots_sem) = args
+      (blocks_hbm_ref, tok_hbm_ref, w_hbm_ref, y_hbm_ref, o_hbm_ref, win_ref,
+       out_ref, blocks_ref, tok_smem_ref, w_smem_ref, win_sem, out_sem,
+       slots_sem) = args
     else:
-      (blocks_ref, tok_hbm_ref, y_hbm_ref, o_hbm_ref, win_ref, out_ref,
-       tok_smem_ref, win_sem, out_sem, slots_sem) = args
+      (blocks_hbm_ref, tok_hbm_ref, y_hbm_ref, o_hbm_ref, win_ref, out_ref,
+       blocks_ref, tok_smem_ref, win_sem, out_sem, slots_sem) = args
       w_hbm_ref = w_smem_ref = None
+    # The block table comes in through HBM and is copied here: as an SMEM
+    # operand XLA stages it with an async copy that can wait behind other
+    # DMAs (7 ms per MoE layer on the 4x4x4 proxy).
+    blocks_copy = pltpu.make_async_copy(blocks_hbm_ref, blocks_ref, win_sem.at[0])
+    blocks_copy.start()
+    blocks_copy.wait()
     num_blocks = blocks_ref[0]
 
     def _block(blk):
@@ -1172,6 +1179,7 @@ def ragged_segment_reduce_tc(
   scratch = [
       pltpu.VMEM((num_buffers, rows_window, d_dim), y_sorted.dtype),
       pltpu.VMEM((num_buffers, block_size + 1, dim0, dim1), y_sorted.dtype),
+      pltpu.SMEM(metadata.blocks.shape, jnp.int32),
       pltpu.SMEM((num_buffers * slots_window,), jnp.int32),
   ]
   if has_weights:
@@ -1183,8 +1191,7 @@ def ragged_segment_reduce_tc(
       _kernel,
       out_shape=jax.ShapeDtypeStruct((num_out_tokens, dim0, dim1),
                                      y_sorted.dtype),
-      in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)]
-      + [hbm_spec] * (len(args) - 1),
+      in_specs=[hbm_spec] * len(args),
       out_specs=hbm_spec,
       scratch_shapes=scratch,
       compiler_params=pltpu.CompilerParams(
