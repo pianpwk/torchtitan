@@ -197,37 +197,55 @@ class _EpReduceScatter(torch.autograd.Function):
     return grad_in, None, None
 
 
-class _RoECombineReduceScatter(torch.autograd.Function):
-  """Reduce-scatters the RoE combine's ``[G, D // 128, 128]`` to ``[T, D]``.
+class _RoETokenAllGather(torch.autograd.Function):
+  """All-gathers the local ``[T, D]`` tokens as ``[G, D]`` for the RoE row gather.
 
-  The backward relayouts the local ``[T, D]`` gradient with
-  ``roe_tokens_to_3d`` and all-gathers it 3-D for the gather kernel, instead of
-  relayouting the all-gathered ``[G, D]``.
+  The backward takes the gather-reduce's ``[G, D // 128, 128]`` rows (handed
+  back as a ``[G, D]`` reshape that XLA folds with the one here) and
+  reduce-scatters them 3-D, as the kernels lay them out.
   """
 
   @staticmethod
-  def forward(ctx, partial_GCL: torch.Tensor, ep_mesh, pg) -> torch.Tensor:
+  def forward(ctx, x_TD: torch.Tensor, ep_mesh, pg) -> torch.Tensor:
+    ctx.set_materialize_grads(False)
+    ctx.ep_mesh = ep_mesh
+    ctx.pg = pg
+    return _ep_all_gather_impl(x_TD, ep_mesh, pg)
+
+  @staticmethod
+  @once_differentiable
+  def backward(ctx, grad_GD: torch.Tensor | None):
+    if grad_GD is None or not ctx.needs_input_grad[0]:
+      return None, None, None
+    num_tokens, dim = grad_GD.shape
+    grad_TCL = _ep_reduce_scatter_sum_impl(
+        grad_GD.reshape(num_tokens, dim // 128, 128), ctx.ep_mesh, ctx.pg
+    )
+    return grad_TCL.reshape(grad_TCL.shape[0], dim), None, None
+
+
+class _RoECombineReduceScatter(torch.autograd.Function):
+  """Reduce-scatters the RoE combine's ``[G, D]`` partial sums to ``[T, D]``.
+
+  The backward all-gathers the ``[T, D]`` gradient 2-D for the combine
+  backward's SparseCore row gather.
+  """
+
+  @staticmethod
+  def forward(ctx, partial_GD: torch.Tensor, ep_mesh, pg) -> torch.Tensor:
     ctx.set_materialize_grads(False)
     ctx.ep_mesh = ep_mesh
     ctx.pg = pg
     # Reduce-scatter the 2-D view: XLA keeps its own layout for it, so the
     # reduce-scatter and the op consuming its result round as before.
-    return _ep_reduce_scatter_sum_impl(
-        partial_GCL.reshape(partial_GCL.shape[0], -1), ep_mesh, pg
-    )
+    return _ep_reduce_scatter_sum_impl(partial_GD, ep_mesh, pg)
 
   @staticmethod
   @once_differentiable
   def backward(ctx, grad_TD: torch.Tensor | None):
     if grad_TD is None or not ctx.needs_input_grad[0]:
       return None, None, None
-    # pylint: disable-next=g-import-not-at-top
-    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
-        roe_tokens_to_3d,
-    )
-
-    grad_TCL = roe_tokens_to_3d(grad_TD)
-    return _ep_all_gather_impl(grad_TCL, ctx.ep_mesh, ctx.pg), None, None
+    return _ep_all_gather_impl(grad_TD, ctx.ep_mesh, ctx.pg), None, None
 
 
 def _ragged_all_to_all_impl(
@@ -1013,7 +1031,6 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         roe_gather_out_2d,
         roe_gather_row_scales,
         roe_sort_gather,
-        roe_tokens_to_3d,
         safe_gather_block_size,
         safe_reduce_block_size,
         SCALE_DSCORE_BLOCK_ROWS,
@@ -1096,15 +1113,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         self._record_dropped_count(x_TD, dropped_count)
 
       with annotate_region(MOE_EP_DISPATCH):
-        # The gather kernel reads tokens as [G, D // 128, 128] rows. Relayout
-        # the local [T, D] before the all-gather, not the gathered [G, D]:
-        # 1 / ep_size of the copy bytes.
-        x_TCL = roe_tokens_to_3d(x_TD)
-        x_all_GCL = _EpAllGather.apply(x_TCL, self.ep_mesh, pg)
+        # The row gather reads the all-gathered [G, D] tokens directly.
+        x_all_GD = _RoETokenAllGather.apply(x_TD, self.ep_mesh, pg)
         scores_all_GK = _EpAllGather.apply(topk_scores_TK, self.ep_mesh, pg)
 
       routed_input_RD = roe_sort_gather(
-          x_all_GCL,
+          x_all_GD,
           token_ids_sorted_M,
           start_count_2,
           src_rows,
@@ -1196,7 +1210,9 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             zero_pad_tail=metadata.zero_pad_tail,
         )
       with annotate_region(MOE_EP_COMBINE):
-        return _RoECombineReduceScatter.apply(partial_GCL, self.ep_mesh, pg)
+        return _RoECombineReduceScatter.apply(
+            partial_GCL.reshape(partial_GCL.shape[0], -1), self.ep_mesh, pg
+        )
 
   @annotate_fn({"EP": "dispatch"})
   def dispatch(

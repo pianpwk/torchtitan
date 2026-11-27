@@ -1169,6 +1169,35 @@ def _repack_2d_to_3d_valid_tc(
   )(*args)
 
 
+def _xla_window_row_gather(
+    x_GD: jax.Array,
+    token_ids_sorted_M: jax.Array,
+    start_count_2: jax.Array,
+    cap: int,
+    zero_pad_tail: bool,
+) -> jax.Array:
+  """``out[i] = x_GD[token_ids_sorted_M[start + i]]`` for ``i < count`` as an XLA gather.
+
+  XLA runs a row gather of a 2-D ``[G, D]`` operand on the SparseCore
+  (K3 full93 shape, G = cap = 131072, D = 3584: 0.98 ms of SparseCore time and
+  no TensorCore time, vs 1.67 ms for ``ragged_gather_tc`` plus a 0.74 ms
+  relayout of the all-gathered ``[G, D // 128, 128]`` operand on the
+  TensorCore). Rows past ``count`` read row 0 (zeros with ``zero_pad_tail``);
+  the expert matmuls and the combine backward do not read them.
+  """
+  m = token_ids_sorted_M.shape[0]
+  start, count = start_count_2[0], start_count_2[1]
+  iota_cap = jnp.arange(cap, dtype=jnp.int32)
+  valid_cap = iota_cap < count
+  rows_cap = jnp.where(
+      valid_cap, token_ids_sorted_M[jnp.minimum(start + iota_cap, m - 1)], 0
+  )
+  out_RD = x_GD.at[rows_cap].get(mode="promise_in_bounds")
+  if zero_pad_tail:
+    out_RD = jnp.where(valid_cap[:, None], out_RD, jnp.zeros((), out_RD.dtype))
+  return out_RD
+
+
 # --- PyTorch <-> JAX Custom Operators (@pallas.jax_op) ---
 
 
@@ -1253,6 +1282,10 @@ def _roe_gather_fwd(
     gather_block_size: int,
     zero_pad_tail: bool,
 ) -> jax.Array:
+  if x_all_GCL.ndim == 2:  # [G, D] tokens: SparseCore row gather.
+    return _xla_window_row_gather(
+        x_all_GCL, token_ids_sorted_M, start_count_2, cap, zero_pad_tail
+    )
   _, num_chunks, lanes = x_all_GCL.shape
   d_dim = num_chunks * lanes
   itemsize = jnp.dtype(x_all_GCL.dtype).itemsize
@@ -1377,15 +1410,19 @@ def _roe_unsort_bwd(
     gather_block_size: int,
     zero_pad_tail: bool,
 ) -> tuple[jax.Array, jax.Array]:
-  _, num_chunks, lanes = grad_partial_GCL.shape
-  d_dim = num_chunks * lanes
   cap = routed_output_RD.shape[0]
   m = scores_flat_M.shape[0]
   start = start_count_2[0]
   count = start_count_2[1]
+  d_dim = routed_output_RD.shape[1]
 
   itemsize = jnp.dtype(grad_partial_GCL.dtype).itemsize
-  if roe_gather_out_2d(cap, itemsize, zero_pad_tail):
+  if grad_partial_GCL.ndim == 2:  # [G, D] gradient: SparseCore row gather.
+    g_gathered_RD = _xla_window_row_gather(
+        grad_partial_GCL, token_ids_sorted_M, start_count_2, cap,
+        zero_pad_tail,
+    )
+  elif roe_gather_out_2d(cap, itemsize, zero_pad_tail):
     eff_block = min(
         gather_block_size,
         safe_gather_block_size(
@@ -1482,8 +1519,10 @@ def _roe_unsort_backward(ctx, grad_partial_GCL):
       window_slot_order_cap,
       start_count_2,
   ) = ctx.saved_tensors
+  # Gather the gradient as [G, D] rows (SparseCore gather); with the combine's
+  # 2-D reduce-scatter this reshape folds into its all-gather backward.
   grad_routed_RD, grad_scores_flat_M = _roe_unsort_bwd(
-      grad_partial_GCL.contiguous(),
+      grad_partial_GCL.reshape(grad_partial_GCL.shape[0], -1).contiguous(),
       routed_output_RD,
       scores_flat_M,
       token_ids_sorted_M,
@@ -1630,6 +1669,7 @@ class _RoESortGather(torch.autograd.Function):
       zero_pad_tail: bool,
   ) -> torch.Tensor:
     ctx.save_for_backward(start_count_2, src_rows, tokens, blocks)
+    ctx.x_shape = x_all_GCL.shape
     ctx.num_indices = cap
     ctx.num_out_tokens = x_all_GCL.shape[0]
     ctx.top_k = top_k
@@ -1657,7 +1697,10 @@ class _RoESortGather(torch.autograd.Function):
         ctx.top_k,
         ctx.reduce_block_size,
     )
-    return (grad_x_all_GCL,) + (None,) * 10
+    # The reduce writes [G, D // 128, 128] rows. For 2-D tokens the caller's
+    # all-gather backward (`roe_tokens_all_gather`) reshapes this back before
+    # its reduce-scatter, and XLA folds the two reshapes.
+    return (grad_x_all_GCL.reshape(ctx.x_shape),) + (None,) * 10
 
 
 def roe_sort_gather(
@@ -1770,7 +1813,7 @@ class _RoEUnsortReduce(torch.autograd.Function):
   def backward(ctx, grad_partial_GCL: torch.Tensor):
     token_ids_sorted_M, start_count_2 = ctx.saved_tensors
     grad_routed_RD = _roe_gather_fwd(
-        grad_partial_GCL.contiguous(),
+        grad_partial_GCL.reshape(grad_partial_GCL.shape[0], -1).contiguous(),
         token_ids_sorted_M,
         start_count_2,
         ctx.cap,
