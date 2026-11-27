@@ -968,6 +968,259 @@ def ragged_gather_reduce_tc(
   )(*call_args)
 
 
+def ragged_segment_reduce_tc(
+    y_sorted: jax.Array,
+    metadata: RaggedGatherReduceMetadata,
+    *,
+    num_out_tokens: int,
+    top_k: int,
+    weights: jax.Array | None = None,
+) -> jax.Array:
+  """``ragged_gather_reduce_tc`` on rows already gathered into compacted slot order.
+
+  ``y_sorted`` is ``[cap, D]`` with row ``s`` = ``x[metadata.src_rows[s]]``
+  (an XLA row gather, which runs on the SparseCore). Each block of the
+  gather-reduce block table then reads its contiguous slot range with one
+  dense DMA instead of one DMA per slot, and reduces it in 16-row slabs
+  straight from the 2-D window, so no 2-D -> 3-D repack pass is needed. The
+  per-token FP32 sums run in the same slot order with the same optional
+  per-slot weights (``float32[slots_len]``, by compacted slot), so the result
+  is bitwise equal to ``ragged_gather_reduce_tc`` on the repacked rows.
+  """
+  cap, d_dim = y_sorted.shape
+  dim0, dim1 = d_dim // 128, 128
+  row_tile = _packed_row_tile(jnp.dtype(y_sorted.dtype).itemsize)
+  block_size = metadata.block_size
+  fields = _RAGGED_GATHER_REDUCE_TC_BLOCK_FIELDS
+  align = _RAGGED_GATHER_REDUCE_TC_ALIGN
+  _, window, slots_len = _ragged_gather_reduce_tc_layout(
+      metadata.num_indices, top_k, block_size, num_out_tokens=num_out_tokens
+  )
+  # Row window of a block: its <= block_size - 1 slots from a row-tile
+  # aligned start, read in whole row tiles.
+  rows_window = pl.cdiv(block_size + 2 * row_tile, row_tile) * row_tile
+  # Slot-metadata window: starts one row tile early (the first slab's rows
+  # before the block) and covers the last slab's rows past it.
+  slots_window = window + align
+  slots_len_padded = slots_len + align
+  if cap < rows_window or cap % row_tile:
+    raise ValueError(
+        f"ragged_segment_reduce_tc needs cap ({cap}) to be a multiple of"
+        f" {row_tile} and >= {rows_window}"
+    )
+  if num_out_tokens == 0:
+    return jnp.zeros((0, dim0, dim1), y_sorted.dtype)
+  has_weights = weights is not None
+  num_buffers = 2
+
+  def _kernel(*args):
+    if has_weights:
+      (blocks_ref, tok_hbm_ref, w_hbm_ref, y_hbm_ref, o_hbm_ref, win_ref,
+       out_ref, tok_smem_ref, w_smem_ref, win_sem, out_sem, slots_sem) = args
+    else:
+      (blocks_ref, tok_hbm_ref, y_hbm_ref, o_hbm_ref, win_ref, out_ref,
+       tok_smem_ref, win_sem, out_sem, slots_sem) = args
+      w_hbm_ref = w_smem_ref = None
+    num_blocks = blocks_ref[0]
+
+    def _block(blk):
+      entry = 1 + fields * blk
+      return tuple(blocks_ref[entry + f] for f in range(fields))
+
+    def _slots_start(slot_start):
+      return jnp.minimum(
+          (jnp.maximum(slot_start - row_tile, 0) // align) * align,
+          slots_len_padded - slots_window,
+      )
+
+    def _rows_start(slot_start):
+      return jnp.minimum((slot_start // row_tile) * row_tile, cap - rows_window)
+
+    def _loads(blk):
+      slot_start = _block(blk)[0]
+      b = blk % num_buffers
+      ws = pl.multiple_of(_slots_start(slot_start), align)
+      copies = [
+          pltpu.make_async_copy(
+              tok_hbm_ref.at[pl.ds(ws, slots_window)],
+              tok_smem_ref.at[pl.ds(b * slots_window, slots_window)],
+              slots_sem.at[b],
+          )
+      ]
+      if has_weights:
+        copies.append(
+            pltpu.make_async_copy(
+                w_hbm_ref.at[pl.ds(ws, slots_window)],
+                w_smem_ref.at[pl.ds(b * slots_window, slots_window)],
+                slots_sem.at[b],
+            )
+        )
+      copies.append(
+          pltpu.make_async_copy(
+              y_hbm_ref.at[
+                  pl.ds(pl.multiple_of(_rows_start(slot_start), row_tile),
+                        rows_window),
+                  :,
+              ],
+              win_ref.at[b],
+              win_sem.at[b],
+          )
+      )
+      return copies
+
+    def _pow2_chunks(n, fn):
+      off = 0
+      for k in reversed(range(block_size.bit_length())):
+        size = 1 << k
+        bit = n & size
+
+        def _fn_if_bit_set(off=off, size=size):
+          fn(off, size)
+
+        pl.when(bit != 0)(_fn_if_bit_set)
+        off = off + bit
+
+    def _out_wait(blk):
+      b = blk % num_buffers
+
+      def _wait(off, size):
+        del off
+        rows = out_ref.at[b, pl.ds(0, size)]
+        pltpu.make_async_copy(rows, rows, out_sem.at[b]).wait()
+
+      _pow2_chunks(_block(blk)[3], _wait)
+
+    @pl.when(num_blocks > 0)
+    def _first_loads():
+      for copy in _loads(0):
+        copy.start()
+
+    @pl.loop(0, num_blocks)
+    def _step(i):
+      b = i % num_buffers
+      slot_start, num_slots, token_start, num_tokens = _block(i)
+      for copy in _loads(i):
+        copy.wait()
+
+      @pl.when(i + 1 < num_blocks)
+      def _next_loads():
+        for copy in _loads(i + 1):
+          copy.start()
+
+      @pl.when(i >= num_buffers)
+      def _free_out_buffer():
+        _out_wait(i - num_buffers)
+
+      @pl.loop(0, num_tokens)
+      def _zero_token(t):
+        out_ref[b, t, :, :] = jnp.zeros((dim0, dim1), y_sorted.dtype)
+
+      off = slot_start - _rows_start(slot_start)
+      first_row = (off // row_tile) * row_tile
+      num_slabs = pl.cdiv(off + num_slots - first_row, row_tile)
+      slot_base = b * slots_window + slot_start - _slots_start(slot_start)
+
+      # Whole row-tile slabs of the window. Rows before / after the block's
+      # slots belong to other blocks' tokens (t < 0 / t >= num_tokens): they
+      # never extend a run of this block's tokens and are stored to the
+      # spare row `block_size`.
+      def _slab(k, carry):
+        r = pl.multiple_of(first_row + k * row_tile, row_tile)
+        slab = win_ref[b, pl.ds(r, row_tile), :].reshape(
+            row_tile, dim0, dim1
+        )
+        for u in range(row_tile):
+          prev_t, total = carry
+          j = slot_base + r + u - off
+          t = tok_smem_ref[j] - token_start
+          row = slab[u].astype(jnp.float32)
+          if has_weights:
+            row = (row * w_smem_ref[j]).astype(y_sorted.dtype).astype(
+                jnp.float32
+            )
+          total = jnp.where(t == prev_t, total, 0.0) + row
+          dst = jnp.where((t >= 0) & (t < num_tokens), t, block_size)
+          out_ref[b, dst, :, :] = total.astype(y_sorted.dtype)
+          carry = (t, total)
+        return carry
+
+      jax.lax.fori_loop(
+          0,
+          num_slabs,
+          _slab,
+          (jnp.int32(-1), jnp.zeros((dim0, dim1), jnp.float32)),
+      )
+
+      def _store(off, size):
+        pltpu.make_async_copy(
+            out_ref.at[b, pl.ds(off, size)],
+            o_hbm_ref.at[pl.ds(token_start + off, size)],
+            out_sem.at[b],
+        ).start()
+
+      _pow2_chunks(num_tokens, _store)
+
+    for k in range(num_buffers):
+
+      @pl.when(num_blocks - 1 - k >= 0)
+      def _wait_last_stores(k=k):
+        _out_wait(num_blocks - 1 - k)
+
+  pad = lambda a: jnp.pad(a, (0, slots_len_padded - a.shape[0]))
+  hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+  args = [metadata.blocks, pad(metadata.tokens)]
+  scratch = [
+      pltpu.VMEM((num_buffers, rows_window, d_dim), y_sorted.dtype),
+      pltpu.VMEM((num_buffers, block_size + 1, dim0, dim1), y_sorted.dtype),
+      pltpu.SMEM((num_buffers * slots_window,), jnp.int32),
+  ]
+  if has_weights:
+    args.append(pad(weights.astype(jnp.float32)))
+    scratch.append(pltpu.SMEM((num_buffers * slots_window,), jnp.float32))
+  args.append(y_sorted)
+  scratch += [pltpu.SemaphoreType.DMA((num_buffers,))] * 3
+  return pl.pallas_call(
+      _kernel,
+      out_shape=jax.ShapeDtypeStruct((num_out_tokens, dim0, dim1),
+                                     y_sorted.dtype),
+      in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)]
+      + [hbm_spec] * (len(args) - 1),
+      out_specs=hbm_spec,
+      scratch_shapes=scratch,
+      compiler_params=pltpu.CompilerParams(
+          vmem_limit_bytes=pallas_vmem.vmem_limit_bytes(),
+      ),
+      name="ragged_segment_reduce_tc",
+  )(*args)
+
+
+def _segment_reduce_supported(cap: int, d_dim: int, itemsize: int, block_size: int) -> bool:
+  row_tile = _packed_row_tile(itemsize)
+  rows_window = pl.cdiv(block_size + 2 * row_tile, row_tile) * row_tile
+  return d_dim % 128 == 0 and cap % row_tile == 0 and cap >= rows_window
+
+
+def _sc_gather_segment_reduce(
+    x_RD: jax.Array,
+    meta: RaggedGatherReduceMetadata,
+    *,
+    num_out_tokens: int,
+    top_k: int,
+    w_rows_R: jax.Array | None = None,
+) -> jax.Array:
+  """Gathers ``x_RD`` rows into compacted slot order (SparseCore) and reduces them."""
+  cap = x_RD.shape[0]
+  src_R = meta.src_rows[:cap]
+  y_sorted = x_RD.at[src_R].get(mode="promise_in_bounds")
+  weights = None
+  if w_rows_R is not None:
+    weights = w_rows_R.at[src_R].get(mode="promise_in_bounds")
+  return ragged_segment_reduce_tc(
+      y_sorted, meta, num_out_tokens=num_out_tokens, top_k=top_k,
+      weights=weights,
+  )
+
+
 def _scale_dscore_d_chunk(
     d_dim: int, block: int, itemsize: int, vmem_limit: int
 ) -> int | None:
@@ -1342,6 +1595,13 @@ def _roe_gather_bwd(
       block_size=reduce_block_size,
       num_indices=num_indices,
   )
+  if _segment_reduce_supported(
+      grad_routed_RD.shape[0], grad_routed_RD.shape[1],
+      jnp.dtype(grad_routed_RD.dtype).itemsize, reduce_block_size,
+  ):
+    return _sc_gather_segment_reduce(
+        grad_routed_RD, meta, num_out_tokens=num_out_tokens, top_k=top_k
+    )
   grad3d = _repack_2d_to_3d_valid_tc(grad_routed_RD, start_count_2[1])
   return ragged_gather_reduce_tc(
       grad3d,
@@ -1391,6 +1651,14 @@ def _roe_unsort_fwd(
       block_size=reduce_block_size,
       num_indices=cap,
   )
+  if _segment_reduce_supported(
+      cap, routed_output_RD.shape[1],
+      jnp.dtype(routed_output_RD.dtype).itemsize, reduce_block_size,
+  ):
+    return _sc_gather_segment_reduce(
+        routed_output_RD, meta, num_out_tokens=num_out_tokens, top_k=top_k,
+        w_rows_R=w_rows_cap,
+    )
   return ragged_gather_reduce_tc(
       _repack_2d_to_3d_valid_tc(routed_output_RD, count, w_rows_cap),
       meta,
