@@ -1213,18 +1213,13 @@ def _sc_gather_segment_reduce(
     *,
     num_out_tokens: int,
     top_k: int,
-    w_rows_R: jax.Array | None = None,
 ) -> jax.Array:
   """Gathers ``x_RD`` rows into compacted slot order (SparseCore) and reduces them."""
   cap = x_RD.shape[0]
   src_R = meta.src_rows[:cap]
   y_sorted = x_RD.at[src_R].get(mode="promise_in_bounds")
-  weights = None
-  if w_rows_R is not None:
-    weights = w_rows_R.at[src_R].get(mode="promise_in_bounds")
   return ragged_segment_reduce_tc(
-      y_sorted, meta, num_out_tokens=num_out_tokens, top_k=top_k,
-      weights=weights,
+      y_sorted, meta, num_out_tokens=num_out_tokens, top_k=top_k
   )
 
 
@@ -1658,14 +1653,12 @@ def _roe_unsort_fwd(
       block_size=reduce_block_size,
       num_indices=cap,
   )
-  if _segment_reduce_supported(
-      cap, routed_output_RD.shape[1],
-      jnp.dtype(routed_output_RD.dtype).itemsize, reduce_block_size,
-  ):
-    return _sc_gather_segment_reduce(
-        routed_output_RD, meta, num_out_tokens=num_out_tokens, top_k=top_k,
-        w_rows_R=w_rows_cap,
-    )
+  # The combine forward stays on the TensorCore kernel: in the forward pass
+  # the SparseCore already runs the dispatch row gather and the EP
+  # collectives, and a second SparseCore gather here queues behind them (K3
+  # full93 8x8x8: forward executables +0.37 s per 2 steps vs the TensorCore
+  # gather-reduce). The backward reduce (`_roe_gather_bwd`) uses the
+  # SparseCore gather, where it is a net win.
   return ragged_gather_reduce_tc(
       _repack_2d_to_3d_valid_tc(routed_output_RD, count, w_rows_cap),
       meta,
