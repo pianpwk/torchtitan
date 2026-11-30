@@ -1,6 +1,7 @@
 """TPU recipes for Kimi K3 (text only) on the TPU GraphTrainer."""
 
 import dataclasses
+from typing import Literal
 
 import torch
 from torch.distributed.tensor import Shard
@@ -322,6 +323,63 @@ def _k3_layer_buckets(
   return buckets
 
 
+# ``dense_bucketing="by_shape"``: Muon matrix families that share one bucket
+# across all layers (same matrix shape or same per-head block shape).
+# Parameters not listed get a bucket of their own name (e.g.
+# ``feed_forward.w1`` of layer 0).
+_K3_SHAPE_FAMILIES = {
+    "delta_attention.output_proj": "o_proj",
+    "attention.wo": "o_proj",
+    "moe.shared_experts.w1": "shared_w13",
+    "moe.shared_experts.w3": "shared_w13",
+    "moe.shared_experts.w2": "shared_w2",
+    "moe.routed_down": "latent",
+    "moe.routed_up": "latent",
+    "moe.router.gate": "router",
+    "delta_attention.forget_a": "lora_down",
+    "attention.wq_a": "lora_down",
+    "attention.wkv_a": "lora_down",
+    # Per-head [head_dim, dim] blocks.
+    "delta_attention.q_proj": "head_q",
+    "delta_attention.k_proj": "head_k",
+    "delta_attention.v_proj": "head_v",
+    "delta_attention.output_gate": "head_gate",
+    "attention.gate": "head_gate",
+    # Small per-head blocks.
+    "delta_attention.forget_b": "head_small",
+    "attention.wq_b": "head_small",
+    "attention.wkv_b": "head_small",
+    "feed_forward.w1": "dense_ffn",
+    "feed_forward.w2": "dense_ffn",
+    "feed_forward.w3": "dense_ffn",
+}
+
+
+def _k3_shape_buckets(
+    layer_fqns: list[dict[str, ComputeLayout]],
+) -> list[BucketConfig]:
+  """One bucket per matrix family (``_K3_SHAPE_FAMILIES``) across all layers,
+  routed experts excluded.
+
+  On TPU every all-to-all pads each (source, destination) segment to the
+  largest pair (equal splits), so a bucket costs every rank about the largest
+  volume one owner receives. A bucket of many same-shape matrices keeps that
+  close to the packed volume; a layer bucket mixing one large and many small
+  matrices does not.
+  """
+  families: dict[str, list[str]] = {}
+  for shardings in layer_fqns:
+    for fqn in shardings:
+      if ".routed_experts." in fqn:
+        continue
+      suffix = fqn.split(".", 2)[2].removesuffix(".weight")
+      families.setdefault(_K3_SHAPE_FAMILIES.get(suffix, suffix), []).append(fqn)
+  return [
+      BucketConfig(name=family, patterns=tuple(fqns))
+      for family, fqns in families.items()
+  ]
+
+
 def _k3_muon_kwargs(lr: float) -> dict[str, object]:
   return {"lr": lr, "weight_decay": 0.1, "adjust_lr_fn": "match_rms_adamw"}
 
@@ -403,7 +461,12 @@ def graph_trainer_kimi_k3_deep8_e896_dist_muon() -> TpuGraphTrainer.Config:
 
 
 def _k3_spmd_dist_muon_optimizer(
-    model_config, *, expert_bucket_size: int, lr: float = 8e-4
+    model_config,
+    *,
+    expert_bucket_size: int,
+    dense_bucketing: Literal["by_layer", "by_shape"] = "by_layer",
+    max_buckets_per_program: int | None = None,
+    lr: float = 8e-4,
 ) -> TpuOptimizersContainer.Config:
   """``_k3_dist_muon_optimizer`` with the routed experts in ``SpmdDistMuon``.
 
@@ -417,6 +480,11 @@ def _k3_spmd_dist_muon_optimizer(
   ``k`` divides ``E`` (``E`` = 56: ``N`` = 16 needs ``P`` = 2); other
   buckets (e.g. a remainder) run eagerly after the program. Recipes using it
   also need ``_with_spmd_dist_muon_flags``.
+
+  The dense buckets follow ``dense_bucketing``: ``by_layer``
+  (``_k3_layer_buckets``) or ``by_shape`` (``_k3_shape_buckets``).
+  ``max_buckets_per_program`` splits the captured buckets into several
+  programs (``SpmdDistMuon``'s ``max_buckets_per_program``) to bound its HBM.
   """
   layer_fqns = _k3_muon_layouts(model_config)
   layouts = {fqn: layout for d in layer_fqns for fqn, layout in d.items()}
@@ -453,13 +521,16 @@ def _k3_spmd_dist_muon_optimizer(
                   f: layouts[f] for b in expert_buckets for f in b.patterns
               },
               "bucket_configs": expert_buckets,
+              "max_buckets_per_program": max_buckets_per_program,
           },
           "DistMuon": {
               "compute_sharding_by_fqn": {
                   f: v for f, v in layouts.items() if ".routed_experts." not in f
               },
               "bucket_configs": tuple(
-                  _k3_layer_buckets(layer_fqns, routed_experts=False)
+                  _k3_shape_buckets(layer_fqns)
+                  if dense_bucketing == "by_shape"
+                  else _k3_layer_buckets(layer_fqns, routed_experts=False)
               ),
           },
       },
@@ -500,6 +571,52 @@ def graph_trainer_kimi_k3_deep8_e896_spmd_dist_muon() -> TpuGraphTrainer.Config:
   cfg = graph_trainer_kimi_k3_deep8_e896()
   cfg.optimizer = _k3_spmd_dist_muon_optimizer(
       cfg.model_spec.model, expert_bucket_size=2
+  )
+  _with_spmd_dist_muon_flags(cfg)
+  return cfg
+
+
+def graph_trainer_kimi_k3_full93_e896_fused_kda_spmd_dist_muon(
+) -> TpuGraphTrainer.Config:
+  """``graph_trainer_kimi_k3_full93_e896_fused_kda`` with DistMuon, routed
+  experts captured in ``SpmdDistMuon``, dense matrices eager (``by_shape``).
+
+  Dense buckets by shape family: at FSDP1024 every equal-split all-to-all
+  costs each rank about one owner's receive volume, so 12 family buckets
+  (6.0 GiB padded per rank per step) beat 47 layer buckets (16.0 GiB): 37.55 vs
+  44.12 s per step on 8x8x8, identical loss.
+
+  Expert buckets hold eight same-shape tensors: at EP16 x eFSDP64 (8x8x8,
+  TP1) eight tensors of 56 local experts split into equal runs of seven
+  experts per eFSDP rank (two would give 1.75). 92 MoE layers give 23 w1 / w3
+  buckets and 11 w2 buckets plus one remainder of four w2 tensors, which runs
+  eagerly. The 34 captured buckets run as five programs of at most seven:
+  one program would keep every bucket's buffers live (about 2.5 GiB of
+  temporaries per bucket of this size at 128 ranks) plus non-aliased new
+  parameters and momenta, beyond HBM next to ~30 GiB of fp32 expert
+  parameters, gradients and momenta per rank.
+  """
+  cfg = graph_trainer_kimi_k3_full93_e896_fused_kda()
+  cfg.optimizer = _k3_spmd_dist_muon_optimizer(
+      cfg.model_spec.model,
+      expert_bucket_size=8,
+      dense_bucketing="by_shape",
+      max_buckets_per_program=7,
+  )
+  _with_spmd_dist_muon_flags(cfg)
+  return cfg
+
+
+def graph_trainer_kimi_k3_deep8_e448_spmd_dist_muon_split_check(
+) -> TpuGraphTrainer.Config:
+  """``graph_trainer_kimi_k3_deep8_e448_spmd_dist_muon`` with the captured
+  buckets in programs of at most two (five programs), a 128-rank check of the
+  split path the full93 recipe takes. Programs 0-2 hold same-shape w1 / w3
+  buckets and share one trace, as the full93 recipe's first three programs
+  do."""
+  cfg = graph_trainer_kimi_k3_deep8_e448()
+  cfg.optimizer = _k3_spmd_dist_muon_optimizer(
+      cfg.model_spec.model, expert_bucket_size=2, max_buckets_per_program=2
   )
   _with_spmd_dist_muon_flags(cfg)
   return cfg
