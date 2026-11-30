@@ -74,14 +74,16 @@ def _is_rank_symmetric(plan: Any) -> bool:
 
 
 def _run_buckets(
-    optimizer: "SpmdCompiledDistMuon", local_grads: dict[str, torch.Tensor]
+    optimizer: "SpmdCompiledDistMuon",
+    program: int,
+    local_grads: dict[str, torch.Tensor],
 ) -> None:
     # Gradients enter as an explicit input: tracing an optimizer makes Dynamo
     # guard on the identity of every ``param.grad`` it reads, and the trainer
     # allocates new gradients each step (one recompile per step).
     optimizer._step_local_grads = local_grads
     optimizer._redistribution_runtime.run(
-        optimizer._captured_plans,
+        optimizer._program_plans[program],
         local_tensor_spec=optimizer._local_tensor_spec,
         prepare=optimizer._prepare_local,
         compute=optimizer._compute_update,
@@ -96,9 +98,21 @@ class SpmdCompiledDistMuon(DistMuon):
     Validation and state creation (``_preflight_step``) stay eager. The
     scheduled LR enters the program as a 0-d tensor, so LR warmup and decay do
     not recompile it.
+
+    ``max_buckets_per_program`` splits the captured buckets into consecutive
+    programs of at most that many buckets. One program keeps every bucket's
+    exchange buffers and Newton-Schulz temporaries live at once (so the
+    all-to-alls can overlap) and returns new parameters and momenta without
+    aliasing the inputs, so its HBM grows with the number of buckets; several
+    programs bound it, overlapping only within each.
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        max_buckets_per_program: int | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         # Buckets whose per-rank program would differ (e.g. a remainder bucket
         # whose experts do not split evenly over the transport group) run
@@ -115,7 +129,14 @@ class SpmdCompiledDistMuon(DistMuon):
                 f"{len(self._bucket_plans)} buckets are not rank-symmetric "
                 "and run eagerly"
             )
-        self._compiled_run: Callable[..., None] | None = None
+        size = max_buckets_per_program or max(len(self._captured_plans), 1)
+        if size < 1:
+            raise ValueError(f"max_buckets_per_program must be >= 1, got {size}")
+        self._program_plans = tuple(
+            self._captured_plans[i : i + size]
+            for i in range(0, len(self._captured_plans), size)
+        )
+        self._compiled_runs: tuple[Callable[..., None], ...] | None = None
         self._step_local_grads: dict[str, torch.Tensor] | None = None
 
     def _local_gradient_and_momentum(self, compute_layout: Any) -> Any:
@@ -137,13 +158,17 @@ class SpmdCompiledDistMuon(DistMuon):
         if closure is not None:
             raise ValueError("SpmdCompiledDistMuon does not support a closure")
         self._preflight_step()
-        if self._compiled_run is None:
-            self._compiled_run = torch.compile(
-                torch.tpu.distributed.spmd_safe(_run_buckets),
-                backend="tpu",
-                fullgraph=True,
-                dynamic=False,
-                options={"serializable": False},
+        if self._compiled_runs is None:
+            # One torch.compile per program: each has its own guards and cache.
+            self._compiled_runs = tuple(
+                torch.compile(
+                    torch.tpu.distributed.spmd_safe(_run_buckets),
+                    backend="tpu",
+                    fullgraph=True,
+                    dynamic=False,
+                    options={"serializable": False},
+                )
+                for _ in self._program_plans
             )
         group = self.param_groups[0]
         lr = group["lr"]
@@ -154,7 +179,8 @@ class SpmdCompiledDistMuon(DistMuon):
             for layout in self._parameter_compute_layouts
         }
         try:
-            self._compiled_run(self, local_grads)
+            for program, run in enumerate(self._compiled_runs):
+                run(self, program, local_grads)
         finally:
             group["lr"] = lr
             self._step_local_grads = None
