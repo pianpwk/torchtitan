@@ -32,6 +32,7 @@ from ._optimizer_reshard_schedule import (
     _PackedAllToAllSchedule,
     _RedistributionBucketPlan,
     _TensorRegion,
+    _TPU_ALL_TO_ALL_COLUMNS,
 )
 
 
@@ -114,11 +115,32 @@ def _execute_packed_all_to_all(
             input[: schedule.input_buffer_numel]
         )
         return
+    output = output[: schedule.output_buffer_numel]
+    input = input[: schedule.input_buffer_numel]
+    output_split_sizes = schedule.output_split_sizes
+    input_split_sizes = schedule.input_split_sizes
+    # TODO: Drop once XLA TPU handles flat all-to-all buffers well. TPU arrays
+    # are stored in (8, 128) tiles and the all-to-all sends whole tiles to each
+    # destination. A flat buffer, or a 2-D one whose per-destination block is
+    # not whole tiles, is padded and compacted around the collective by
+    # relayout copies whose code grows with the buffer: seconds to minutes of
+    # compile per bucket shape and a fraction of the bandwidth. As [rows, 128]
+    # with every split a multiple of 8 rows (the schedule pads splits to 1024
+    # elements), each destination's block is whole tiles and the view is free.
+    if output.device.type == "tpu":
+        output = output.view(-1, _TPU_ALL_TO_ALL_COLUMNS)
+        input = input.view(-1, _TPU_ALL_TO_ALL_COLUMNS)
+        output_split_sizes = [
+            size // _TPU_ALL_TO_ALL_COLUMNS for size in output_split_sizes
+        ]
+        input_split_sizes = [
+            size // _TPU_ALL_TO_ALL_COLUMNS for size in input_split_sizes
+        ]
     torch.distributed.all_to_all_single(
-        output[: schedule.output_buffer_numel],
-        input[: schedule.input_buffer_numel],
-        output_split_sizes=schedule.output_split_sizes,
-        input_split_sizes=schedule.input_split_sizes,
+        output,
+        input,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
         group=schedule.process_group,
     )
 
