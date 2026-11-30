@@ -330,10 +330,18 @@ class PartitionDonationTest(absltest.TestCase):
       kwargs["device"] = "cpu"
       return real_empty_strided(*args, **kwargs)
 
-    graph_fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
+    # Some TorchTPU images' PyTorch asserts in the fake-tensor dispatch cache
+    # for a factory op redirected to CPU (make_test_tensor); the cache is
+    # irrelevant to this test.
+    no_fake_cache = mock.patch.object(
+        torch._dynamo.config, "fake_tensor_cache_enabled", False
+    )
+    with no_fake_cache:
+      graph_fake_mode = torch._subclasses.fake_tensor.FakeTensorMode()
     with graph_fake_mode:
       example_input = torch.randn(2, 3)
     with (
+        no_fake_cache,
         mock.patch.object(
             tpu_backend_pass, "_import_static_compiler", return_value=compiler
         ),
