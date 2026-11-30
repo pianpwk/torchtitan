@@ -769,6 +769,26 @@ class _PackedSpan:
 
 
 @dataclass(frozen=True, slots=True)
+class _RaggedAllToAllRows:
+    """Static ``torch.tpu.ops.ragged_all_to_all`` metadata of one participant.
+
+    Counts are rows of ``_TPU_ALL_TO_ALL_COLUMNS`` elements, indexed by
+    position in the process group. ``output_offsets[j]`` is where this
+    participant's segment starts in participant ``j``'s output. Every
+    participant uses the same ``input_rows`` / ``output_rows`` (the largest
+    packed volume any participant sends / receives): the ragged all-to-all
+    needs the same buffer shapes on all ranks.
+    """
+
+    input_offsets: tuple[int, ...]
+    send_sizes: tuple[int, ...]
+    output_offsets: tuple[int, ...]
+    recv_sizes: tuple[int, ...]
+    input_rows: int
+    output_rows: int
+
+
+@dataclass(frozen=True, slots=True)
 class _PackedAllToAllSchedule:
     process_group: dist.ProcessGroup
     participants: tuple[int, ...]
@@ -778,10 +798,23 @@ class _PackedAllToAllSchedule:
     output_split_sizes: list[int]
     input_spans_by_parameter: tuple[tuple[_PackedSpan, ...], ...]
     output_spans_by_parameter: tuple[tuple[_PackedSpan, ...], ...]
+    ragged: _RaggedAllToAllRows | None = None
     input_buffer_numel: int = field(init=False)
     output_buffer_numel: int = field(init=False)
 
     def __post_init__(self) -> None:
+        if self.ragged is not None:
+            object.__setattr__(
+                self,
+                "input_buffer_numel",
+                self.ragged.input_rows * _TPU_ALL_TO_ALL_COLUMNS,
+            )
+            object.__setattr__(
+                self,
+                "output_buffer_numel",
+                self.ragged.output_rows * _TPU_ALL_TO_ALL_COLUMNS,
+            )
+            return
         object.__setattr__(self, "input_buffer_numel", sum(self.input_split_sizes))
         object.__setattr__(self, "output_buffer_numel", sum(self.output_split_sizes))
         if (
@@ -890,12 +923,19 @@ def _build_packed_all_to_all_schedule(
         for routes in routes_by_parameter
     )
 
-    # Equal splits: every (source, destination) segment is padded to the
-    # largest pair in the group, rounded up to whole TPU tiles, so all ranks
-    # run the same dense all-to-all with the same buffer sizes.
-    # Every participant derives the same pair sizes from the global routes, so
-    # no communication is needed.
+    # TPU (same buffer shapes on every rank): every participant derives the
+    # same global pair sizes from the routes, so no communication is needed.
+    # Equal splits pad every (source, destination) segment to the largest
+    # pair, rounded up to whole TPU tiles, and run the dense all-to-all. When
+    # that pads the buffers beyond _MAX_EQUAL_SPLIT_PADDING x the largest
+    # packed per-rank volume (owner-based gathers over many ranks: an owner
+    # receives whole matrices, most pairs carry little or nothing), each
+    # segment keeps its packed size rounded up to whole tiles and travels in a
+    # ragged all-to-all with static offsets instead.
     split_stride = None
+    ragged = None
+    input_starts: list[int] | None = None
+    output_starts: list[int] | None = None
     if _requires_equal_all_to_all_splits(process_group):
         pair_numel: dict[tuple[int, int], int] = {}
         for transfers in transfers_by_parameter:
@@ -907,6 +947,19 @@ def _build_packed_all_to_all_schedule(
         split_stride = -(-max_pair_numel // _TPU_ALL_TO_ALL_SPLIT_ALIGNMENT) * (
             _TPU_ALL_TO_ALL_SPLIT_ALIGNMENT
         )
+        sent: dict[int, int] = {}
+        received: dict[int, int] = {}
+        for (source, destination), numel in pair_numel.items():
+            sent[source] = sent.get(source, 0) + numel
+            received[destination] = received.get(destination, 0) + numel
+        packed = max((*sent.values(), *received.values()), default=0)
+        if split_stride * len(participants) > (
+            _MAX_EQUAL_SPLIT_PADDING * packed
+        ) and any(source != destination for source, destination in pair_numel):
+            split_stride = None
+            ragged, input_starts, output_starts = _ragged_all_to_all_rows(
+                pair_numel, participants, local_participant
+            )
 
     # This participant's sends grouped by destination and receives grouped by
     # source, each in (parameter, transfer) order.
@@ -925,6 +978,7 @@ def _build_packed_all_to_all_schedule(
 
     def pack(
         regions_by_peer: dict[int, list[tuple[int, _TensorRegion]]],
+        starts: list[int] | None,
     ) -> tuple[list[int], list[tuple[int, _PackedSpan]]]:
         split_sizes = []
         spans = []
@@ -932,6 +986,8 @@ def _build_packed_all_to_all_schedule(
         for peer_index, peer in enumerate(participants):
             if split_stride is not None:
                 cursor = peer_index * split_stride
+            elif starts is not None:
+                cursor = starts[peer_index]
             split_start = cursor
             for parameter_index, region in regions_by_peer.get(peer, ()):
                 spans.append((parameter_index, _PackedSpan(region, cursor)))
@@ -941,8 +997,8 @@ def _build_packed_all_to_all_schedule(
             )
         return split_sizes, spans
 
-    input_split_sizes, input_spans = pack(sends)
-    output_split_sizes, output_spans = pack(receives)
+    input_split_sizes, input_spans = pack(sends, input_starts)
+    output_split_sizes, output_spans = pack(receives, output_starts)
 
     return _PackedAllToAllSchedule(
         process_group=process_group,
@@ -961,6 +1017,59 @@ def _build_packed_all_to_all_schedule(
         output_spans_by_parameter=_packed_spans_by_parameter(
             output_spans, len(redistribution_plans)
         ),
+        ragged=ragged,
+    )
+
+
+def _ragged_all_to_all_rows(
+    pair_numel: dict[tuple[int, int], int],
+    participants: tuple[int, ...],
+    local_participant: int,
+) -> tuple[_RaggedAllToAllRows, list[int], list[int]]:
+    """Static ragged all-to-all layout from the global (source, destination) sizes.
+
+    Every rank packs its segments in participant order, each rounded up to a
+    multiple of _TPU_ALL_TO_ALL_SPLIT_ALIGNMENT elements (whole tiles). Returns
+    this participant's metadata and the element offsets of its send segments
+    (by destination) and receive segments (by source).
+    """
+    position = {participant: index for index, participant in enumerate(participants)}
+    columns = _TPU_ALL_TO_ALL_COLUMNS
+    rows_per_tile = _TPU_ALL_TO_ALL_SPLIT_ALIGNMENT // columns
+    num = len(participants)
+    local = position[local_participant]
+    send_sizes = [0] * num
+    recv_sizes = [0] * num
+    sent_rows = [0] * num
+    received_rows = [0] * num
+    # Rows each destination receives from sources ordered before this
+    # participant: where this participant's segment starts in its output.
+    received_before_local = [0] * num
+    for (source, destination), numel in pair_numel.items():
+        rows = -(-numel // _TPU_ALL_TO_ALL_SPLIT_ALIGNMENT) * rows_per_tile
+        source_index, destination_index = position[source], position[destination]
+        sent_rows[source_index] += rows
+        received_rows[destination_index] += rows
+        if source_index < local:
+            received_before_local[destination_index] += rows
+        if source_index == local:
+            send_sizes[destination_index] = rows
+        if destination_index == local:
+            recv_sizes[source_index] = rows
+    input_offsets = list(itertools.accumulate(send_sizes, initial=0))[:-1]
+    output_starts = list(itertools.accumulate(recv_sizes, initial=0))[:-1]
+    ragged = _RaggedAllToAllRows(
+        input_offsets=tuple(input_offsets),
+        send_sizes=tuple(send_sizes),
+        output_offsets=tuple(received_before_local),
+        recv_sizes=tuple(recv_sizes),
+        input_rows=max(sent_rows, default=0),
+        output_rows=max(received_rows, default=0),
+    )
+    return (
+        ragged,
+        [offset * columns for offset in input_offsets],
+        [offset * columns for offset in output_starts],
     )
 
 
@@ -971,6 +1080,11 @@ def _build_packed_all_to_all_schedule(
 # (8, 128) TPU tiles.
 _TPU_ALL_TO_ALL_COLUMNS = 128
 _TPU_ALL_TO_ALL_SPLIT_ALIGNMENT = 8 * _TPU_ALL_TO_ALL_COLUMNS
+
+# An equal-split TPU all-to-all may pad each rank's buffer to at most this
+# multiple of the largest per-rank packed volume; beyond it the schedule uses a
+# ragged all-to-all with static offsets instead.
+_MAX_EQUAL_SPLIT_PADDING = 2
 
 
 def _requires_equal_all_to_all_splits(process_group: dist.ProcessGroup) -> bool:

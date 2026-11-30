@@ -143,6 +143,39 @@ def _reserved_view(
     return tensor[:numel]
 
 
+# Device copies of each ragged schedule's metadata, keyed by schedule identity
+# (the schedule is kept alive next to its tensors).
+_ragged_metadata_cache: dict[
+    int, tuple[_PackedAllToAllSchedule, tuple[Tensor, Tensor, Tensor, Tensor]]
+] = {}
+
+
+def _ragged_metadata(
+    schedule: _PackedAllToAllSchedule, device: torch.device
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    ragged = schedule.ragged
+    assert ragged is not None
+
+    def build() -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        return tuple(  # type: ignore[return-value]
+            torch.tensor(values, dtype=torch.int32, device=device)
+            for values in (
+                ragged.input_offsets,
+                ragged.send_sizes,
+                ragged.output_offsets,
+                ragged.recv_sizes,
+            )
+        )
+
+    if torch.compiler.is_compiling():
+        return build()
+    cached = _ragged_metadata_cache.get(id(schedule))
+    if cached is None or cached[0] is not schedule:
+        cached = (schedule, build())
+        _ragged_metadata_cache[id(schedule)] = cached
+    return cached[1]
+
+
 def _execute_packed_all_to_all(
     schedule: _PackedAllToAllSchedule,
     *,
@@ -156,6 +189,29 @@ def _execute_packed_all_to_all(
         return
     output = output[: schedule.output_buffer_numel]
     input = input[: schedule.input_buffer_numel]
+    if schedule.ragged is not None:
+        # Static-offset ragged all-to-all: only packed rows travel, with the
+        # same buffer shapes on every rank (see _RaggedAllToAllRows).
+        output_rows = output.view(-1, _TPU_ALL_TO_ALL_COLUMNS)
+        metadata = _ragged_metadata(schedule, input.device)
+        eager = not torch.compiler.is_compiling()
+        # TODO: Drop the synchronizations once TorchTPU runs
+        # torch.tpu.ops.ragged_all_to_all in its own program with materialized
+        # buffers, as it does for its eager collectives. Without them, pending
+        # neighbor ops fuse into the ragged all-to-all's program and race with
+        # the incoming transfers (wrong results at 128 ranks).
+        if eager:
+            torch.accelerator.synchronize()
+        received = torch.tpu.ops.ragged_all_to_all(
+            input.view(-1, _TPU_ALL_TO_ALL_COLUMNS),
+            output_rows,
+            *metadata,
+            schedule.process_group.group_name,
+        )
+        if eager:
+            torch.accelerator.synchronize()
+        output_rows.copy_(received)
+        return
     output_split_sizes = schedule.output_split_sizes
     input_split_sizes = schedule.input_split_sizes
     # TODO: Drop once XLA TPU handles flat all-to-all buffers well. TPU arrays
