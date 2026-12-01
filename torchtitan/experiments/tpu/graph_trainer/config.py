@@ -119,10 +119,11 @@ class GraphSplitterConfig:
   # reload pair relative to its first consumer.
   cpu_offload_prefetch_executables: int = 0
   # Join each layer's gathered MoE weights (FSDP all-gathers under ``moe``)
-  # with its Splash attention output in an optimization barrier, so they
-  # finish while attention runs instead of queueing on the SparseCore behind
-  # the routed-token gathers. Values are unchanged. Applies to layers that
-  # have both an MoE and Splash; raises if no layer does.
+  # with its Splash attention output (in Kimi K3's KDA layers, the KDA kernel
+  # output) in an optimization barrier, so they finish while attention runs
+  # instead of queueing on the SparseCore behind the routed-token gathers.
+  # Values are unchanged. Applies to layers that have both an MoE and such a
+  # kernel; raises if no layer does.
   expert_all_gathers_under_splash: bool = False
   # With ``expert_all_gathers_under_splash`` only: also join the expert
   # all-gathers of layers without Splash (Qwen3.5 GatedDeltaNet layers) with

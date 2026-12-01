@@ -13,7 +13,8 @@ behind the dispatch gather, where nothing hides them; meanwhile the SparseCore
 idles through attention.
 
 This pass joins the gathered expert weights of a layer with that layer's Splash
-output in one optimization barrier. Nothing that reads the Splash output can
+output (for Kimi K3's KDA layers, the KDA kernel output) in one optimization
+barrier. Nothing that reads the Splash output can
 start until every expert all-gather is done, so the scheduler issues them
 during QKV and Splash. The Splash output is a kernel output, materialized
 either way, so the barrier changes no values.
@@ -78,6 +79,22 @@ def _is_gathered_expert_weight(node: torch.fx.Node) -> bool:
     )
 
 
+# Kimi K3's KDA forward kernels (``kimi_k3/tokamax_kda.py``, and
+# ``kernels/kda.py`` via ``kimi_k3/fused_kda.py``). K3's KDA layers have no
+# Splash, so their KDA output is the anchor; the training forward returns
+# ``[out, *residuals]``.
+_KDA_FORWARD_OP_NAMES = frozenset(
+    {"tt_kimi_k3::kda_fwd_res", "tt_tpu_kernels::kda_fwd_res"}
+)
+
+
+def _is_kda_forward_op(target: object) -> bool:
+    return (
+        isinstance(target, torch._ops.OpOverload)
+        and target.name() in _KDA_FORWARD_OP_NAMES
+    )
+
+
 def _is_gdn_forward_op(target: object) -> bool:
     """Whether ``target`` is a Tokamax KDA/GDN forward (not backward) op."""
     return is_gated_delta_op(target) and "_bwd" not in target.name()
@@ -86,7 +103,8 @@ def _is_gdn_forward_op(target: object) -> bool:
 def _is_splash_output(node: torch.fx.Node, under_gdn: bool = False) -> bool:
     """Whether ``node`` is the primal output of an anchor forward op.
 
-    That is ``getitem(splash_or_gdn_fwd, 0)``, or, under ``under_gdn``
+    That is ``getitem(splash_or_kda_or_gdn_fwd, 0)`` (Kimi K3's KDA forward
+    always; Qwen3.5's GDN forward only under ``under_gdn``), or, under ``under_gdn``
     (``compile.graph_split.expert_all_gathers_under_gdn``), a GDN forward
     that returns a single tensor (the primal-only ops
     ``_demote_unused_gdn_residuals_pass`` produces).
@@ -102,8 +120,10 @@ def _is_splash_output(node: torch.fx.Node, under_gdn: bool = False) -> bool:
     ):
         return False
     src_target = node.args[0].target
-    return _is_splash_forward_op(src_target) or (
-        under_gdn and _is_gdn_forward_op(src_target)
+    return (
+        _is_splash_forward_op(src_target)
+        or _is_kda_forward_op(src_target)
+        or (under_gdn and _is_gdn_forward_op(src_target))
     )
 
 
