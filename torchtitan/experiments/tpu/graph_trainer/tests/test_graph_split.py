@@ -186,10 +186,13 @@ class _AttentionMoELayer(nn.Module):
     super().__init__()
     self.attention = nn.Linear(8, 8, bias=False)
     self.splash = _SplashCore(_STOCK_STYLE_SPLASH, model_layout=False)
-    self.moe = nn.Linear(8, 8, bias=False)
+    self.moe = nn.Module()
+    self.moe.routed_experts = nn.Linear(8, 8, bias=False)
 
   def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-    return torch.relu(self.moe(self.splash(self.attention(inputs))))
+    return torch.relu(
+        self.moe.routed_experts(self.splash(self.attention(inputs)))
+    )
 
 
 class _AttentionMoEToy(_ToyTransformer):
