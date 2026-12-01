@@ -99,6 +99,11 @@ class GraphSplitterConfig:
   # executable's compute hides it. Holds one executable's gathered weights
   # across the boundary. Needs ``forward_layers_per_executable`` > 0.
   forward_prefetch_parameter_gathers: bool = False
+  # Keep routed-expert weight gathers in their own executable (forward
+  # parameter prefetch and backward fsdp_pipeline "ag" move only the other
+  # gathers): in-executable they keep the kernel-native layout with no boundary
+  # copy. Pair with expert_all_gathers_under_splash to issue them early.
+  prefetch_skip_expert_gathers: bool = False
   # Backward subdivision applied after the top-level forward/backward split.
   # ``by_layer`` groups adjacent layer backward computations and co-locates any
   # attributable FSDP collective chains with their layer. ``fsdp_pipeline``

@@ -37,6 +37,7 @@ from torch.fx.passes.split_module import split_module
 from torchtitan.experiments.graph_trainer.cpu_offload import _is_view
 from torchtitan.experiments.graph_trainer.common_utils import (
     _get_layer_id,
+    _get_module_fqn,
     _is_backward_node,
 )
 from torchtitan.experiments.graph_trainer.graph_pp.partition import (
@@ -59,6 +60,7 @@ from torchtitan.experiments.tpu.graph_trainer.collectives import (
     op_name,
 )
 from torchtitan.experiments.tpu.graph_trainer.passes.expert_all_gathers_under_splash import (
+    _is_gathered_expert_weight,
     apply_expert_all_gathers_under_splash,
 )
 from torchtitan.experiments.tpu.graph_trainer.split_cpu_offload import (
@@ -370,6 +372,7 @@ class GraphSplitter:
           prefetch_parameter_gathers=(
               self.config.forward_prefetch_parameter_gathers
           ),
+          prefetch_skip_expert_gathers=self.config.prefetch_skip_expert_gathers,
       )
       split.forward_graph = forward.module
       split.module.forward_graph = forward.module
@@ -396,6 +399,7 @@ class GraphSplitter:
           cpu_offload_prefetch_executables=(
               self.config.cpu_offload_prefetch_executables
           ),
+          pipeline_skip_expert_gathers=self.config.prefetch_skip_expert_gathers,
       )
       split.backward_graph = backward.module
       split.module.backward_graph = backward.module
@@ -589,10 +593,20 @@ def _downstream_of_waits(chain_nodes: set[torch.fx.Node]) -> set[torch.fx.Node]:
   return out
 
 
+def _is_routed_expert_gather(chain_nodes: set[torch.fx.Node]) -> bool:
+  """Whether a collective chain gathers routed-expert weights."""
+  return any(
+      _is_gathered_expert_weight(node)
+      and ".moe.routed_experts." in _get_module_fqn(node) + "."
+      for node in chain_nodes
+  )
+
+
 def _prefetch_forward_parameter_gathers(
     gm: torch.fx.GraphModule,
     partition_map: dict[torch.fx.Node, int],
     layer_nodes: dict[int, set[torch.fx.Node]],
+    skip_expert_gathers: bool = False,
 ) -> bool:
   """Move each forward parameter gather one executable before its consumer.
 
@@ -601,7 +615,9 @@ def _prefetch_forward_parameter_gathers(
   executable lets that executable's compute hide it, at the cost of holding
   one executable's gathered parameters across the boundary. Gathers whose
   first consumer is in the first executable stay put. Moved nodes leave
-  ``layer_nodes``: they no longer run with their layer's compute.
+  ``layer_nodes``: they no longer run with their layer's compute. With
+  ``skip_expert_gathers``, routed-expert weight gathers stay in their layer's
+  executable (see ``GraphSplitterConfig.prefetch_skip_expert_gathers``).
   """
   hoisted_any = False
   for node in gm.graph.nodes:
@@ -619,6 +635,8 @@ def _prefetch_forward_parameter_gathers(
       continue
     chain_nodes = chains[launch]
     if any(node not in partition_map for node in chain_nodes):
+      continue
+    if skip_expert_gathers and _is_routed_expert_gather(chain_nodes):
       continue
     _, users = chain_boundary(chain_nodes)
     user_partitions = [
@@ -718,6 +736,7 @@ def split_forward_graph_by_layer(
     *,
     isolate_prefix: bool = False,
     prefetch_parameter_gathers: bool = False,
+    prefetch_skip_expert_gathers: bool = False,
 ) -> PartitionedGraph:
   """Split forward into ascending, complete transformer-layer ranges.
 
@@ -845,6 +864,7 @@ def split_forward_graph_by_layer(
         gm,
         partition_map,
         layer_nodes,
+        skip_expert_gathers=prefetch_skip_expert_gathers,
     )
 
   chunked = _materialize_partitioned_graph(
@@ -1021,6 +1041,7 @@ def split_backward_graph_by_layer(
     pipeline_collectives: bool = False,
     pipeline_kinds: tuple[str, ...] = ("ag", "rs"),
     cpu_offload_prefetch_executables: int = 0,
+    pipeline_skip_expert_gathers: bool = False,
 ) -> PartitionedGraph:
   """Split backward by layer, optionally pipelining complete FSDP AG/RS pairs.
 
@@ -1115,7 +1136,16 @@ def split_backward_graph_by_layer(
       "rs": {},
   }
   for launch, (kind, layer_id) in owners.items():
-    partition = collective_partition(kind, layer_id)
+    if (
+        kind == "ag"
+        and pipeline_skip_expert_gathers
+        and _is_routed_expert_gather(collective_chains[launch])
+    ):
+      # Routed-expert weight gathers stay with their layer
+      # (``GraphSplitterConfig.prefetch_skip_expert_gathers``).
+      partition = raw_layer_to_partition[layer_id]
+    else:
+      partition = collective_partition(kind, layer_id)
     _assign_partition(
         partition_map,
         collective_chains[launch],
