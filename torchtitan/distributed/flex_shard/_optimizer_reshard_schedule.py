@@ -11,6 +11,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import math
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -327,10 +328,15 @@ def _validate_redistribution_plan(plan: _RedistributionPlan) -> None:
     compute_by_participant = {
         partition.participant: partition for partition in plan.compute_partitions
     }
+    source_routes_by_participant: dict[int, list[_TensorRegionRoute]] = {}
+    destination_routes_by_participant: dict[int, list[_TensorRegionRoute]] = {}
+    for route in routes:
+        for participant in route.source.participants:
+            source_routes_by_participant.setdefault(participant, []).append(route)
+        for participant in route.destination.participants:
+            destination_routes_by_participant.setdefault(participant, []).append(route)
     for participant in plan.participants:
-        source_routes = tuple(
-            route for route in routes if participant in route.source.participants
-        )
+        source_routes = source_routes_by_participant.get(participant, ())
         _validate_regions_cover_partition(
             tuple(route.logical_region for route in source_routes),
             storage_by_participant[participant].logical_regions,
@@ -343,9 +349,7 @@ def _validate_redistribution_plan(plan: _RedistributionPlan) -> None:
             direction=f"storage source tensor {participant}",
         )
 
-        destination_routes = tuple(
-            route for route in routes if participant in route.destination.participants
-        )
+        destination_routes = destination_routes_by_participant.get(participant, ())
         _validate_regions_cover_partition(
             tuple(route.logical_region for route in destination_routes),
             compute_by_participant[participant].logical_regions,
@@ -807,45 +811,37 @@ def _build_packed_all_to_all_schedule(
         for routes in routes_by_parameter
     )
 
-    input_split_sizes = []
-    input_spans = []
-    input_cursor = 0
-    for destination in participants:
-        split_start = input_cursor
-        for parameter_index, transfers in enumerate(transfers_by_parameter):
-            for (
-                source,
-                transfer_destination,
-                source_region,
-                _destination_region,
-            ) in transfers:
-                if source != local_participant or transfer_destination != destination:
-                    continue
-                input_spans.append(
-                    (parameter_index, _PackedSpan(source_region, input_cursor))
+    # This participant's sends grouped by destination and receives grouped by
+    # source, each in (parameter, transfer) order.
+    sends: dict[int, list[tuple[int, _TensorRegion]]] = {}
+    receives: dict[int, list[tuple[int, _TensorRegion]]] = {}
+    for parameter_index, transfers in enumerate(transfers_by_parameter):
+        for source, destination, source_region, destination_region in transfers:
+            if source == local_participant:
+                sends.setdefault(destination, []).append(
+                    (parameter_index, source_region)
                 )
-                input_cursor += source_region.numel
-        input_split_sizes.append(input_cursor - split_start)
+            if destination == local_participant:
+                receives.setdefault(source, []).append(
+                    (parameter_index, destination_region)
+                )
 
-    output_split_sizes = []
-    output_spans = []
-    output_cursor = 0
-    for source in participants:
-        split_start = output_cursor
-        for parameter_index, transfers in enumerate(transfers_by_parameter):
-            for (
-                transfer_source,
-                destination,
-                _source_region,
-                destination_region,
-            ) in transfers:
-                if transfer_source != source or destination != local_participant:
-                    continue
-                output_spans.append(
-                    (parameter_index, _PackedSpan(destination_region, output_cursor))
-                )
-                output_cursor += destination_region.numel
-        output_split_sizes.append(output_cursor - split_start)
+    def pack(
+        regions_by_peer: dict[int, list[tuple[int, _TensorRegion]]],
+    ) -> tuple[list[int], list[tuple[int, _PackedSpan]]]:
+        split_sizes = []
+        spans = []
+        cursor = 0
+        for peer in participants:
+            split_start = cursor
+            for parameter_index, region in regions_by_peer.get(peer, ()):
+                spans.append((parameter_index, _PackedSpan(region, cursor)))
+                cursor += region.numel
+            split_sizes.append(cursor - split_start)
+        return split_sizes, spans
+
+    input_split_sizes, input_spans = pack(sends)
+    output_split_sizes, output_spans = pack(receives)
 
     return _PackedAllToAllSchedule(
         process_group=process_group,
@@ -867,10 +863,22 @@ def _build_packed_all_to_all_schedule(
     )
 
 
+# Planning queries mesh rank order once per parameter and participant, and
+# ``DeviceMesh.mesh`` rebuilds the rank tensor on every access. DeviceMesh
+# hashes and compares by its rank layout, which fully determines the order.
+_device_mesh_ranks_cache: weakref.WeakKeyDictionary[
+    DeviceMesh, tuple[int, ...]
+] = weakref.WeakKeyDictionary()
+
+
 def _device_mesh_ranks(mesh: DeviceMesh) -> tuple[int, ...]:
     # Process groups can canonicalize rank order, but DeviceMesh order defines
     # which logical shard each global rank holds.
-    return tuple(mesh.mesh.flatten().tolist())
+    ranks = _device_mesh_ranks_cache.get(mesh)
+    if ranks is None:
+        ranks = tuple(mesh.mesh.flatten().tolist())
+        _device_mesh_ranks_cache[mesh] = ranks
+    return ranks
 
 
 def _redistribution_group(mesh: DeviceMesh) -> _RedistributionGroup:
