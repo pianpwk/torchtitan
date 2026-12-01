@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Finish each layer's expert FSDP all-gathers under its Splash attention.
+"""Finish each layer's expert FSDP all-gathers under its attention kernel.
 
 The expert weight all-gathers run on a SparseCore, serially with the
 routed-token gathers that follow routing. Left to itself, the TPU layer
@@ -12,18 +12,20 @@ scheduler overlaps at most one of them with attention and queues the rest
 behind the dispatch gather, where nothing hides them; meanwhile the SparseCore
 idles through attention.
 
-This pass joins the gathered expert weights of a layer with that layer's Splash
-output in one optimization barrier. Nothing that reads the Splash output can
-start until every expert all-gather is done, so the scheduler issues them
-during QKV and Splash. The Splash output is a kernel output, materialized
-either way, so the barrier changes no values.
+This pass joins the gathered expert weights of a layer with that layer's
+attention kernel output (Splash forward, or Kimi K3's KDA forward kernel) in
+one optimization barrier. Nothing that reads the kernel output can start
+until every expert all-gather is done, so the scheduler issues them during QKV
+and the kernel. The kernel output is materialized either way, so the barrier
+changes no values.
 
-Each layer copy that runs Splash gets its own barrier: the forward, and the
-backward copy that recomputes it. A backward copy that reuses a saved Splash
-output has no Splash to anchor on and is left alone.
+Each layer copy that runs the kernel gets its own barrier: the forward, and the
+backward copy that recomputes it. A backward copy that reuses a saved kernel
+output has no kernel to anchor on and is left alone.
 
-The pass applies to any model whose MoE weights live under a ``moe`` module
-(TorchTitan's decoder convention) and whose attention runs Splash: it matches
+The pass applies to any model whose routed-expert weights live under
+``moe.routed_experts`` (TorchTitan's decoder convention) and whose attention
+runs Splash or KDA: it matches
 TorchTPU's dim-d all-gather and the functional all-gather. Layers without both
 are left alone; a graph with none raises, since enabling it there is a
 configuration error.
@@ -58,22 +60,48 @@ from torchtitan.tools.logging import logger
 def _is_gathered_expert_weight(node: torch.fx.Node) -> bool:
     """A gathered expert weight: TorchTPU's dim-d all-gather, or a funcol wait."""
     fqn = _get_module_fqn(node) + "."
+    # Routed experts only: their weights feed grouped-matmul kernels. The
+    # router and shared-expert weights are small and feed XLA dots, whose
+    # fusion a barrier on their input would change.
     if (
         node.op != "call_function"
-        or ".moe." not in fqn
+        or ".moe.routed_experts." not in fqn
         or ".token_dispatcher." in fqn
     ):
         return False
     val = node.meta.get("val")
     if isinstance(val, torch.Tensor) and not val.is_floating_point():
         return False
+    launch = node
     if is_wait_tensor(node):
-        return isinstance(node.args[0], torch.fx.Node) and is_all_gather_into_tensor(
-            node.args[0]
-        )
-    return (
+        launch = node.args[0]
+        if not (
+            isinstance(launch, torch.fx.Node) and is_all_gather_into_tensor(launch)
+        ):
+            return False
+    elif not (
         isinstance(node.target, torch._ops.OpOverload)
         and node.target.name() == "tpu::_all_gather_dim"
+    ):
+        return False
+    # Token traffic annotated "EP" (Ring-of-Experts' routed-token all-gather,
+    # traced under the routed experts' FQN) is activation traffic that depends
+    # on attention, not a parameter gather.
+    return "EP" not in (launch.meta.get("custom") or {})
+
+
+# Kimi K3's KDA forward kernels (``kimi_k3/tokamax_kda.py``,
+# ``kernels/kda.py`` via ``kimi_k3/fused_kda.py``); the training forward
+# returns ``[out, *residuals]``.
+_KDA_FORWARD_OP_NAMES = frozenset(
+    {"tt_kimi_k3::kda_fwd_res", "tt_tpu_kernels::kda_fwd_res"}
+)
+
+
+def _is_attention_kernel(target: object) -> bool:
+    return _is_splash_forward_op(target) or (
+        isinstance(target, torch._ops.OpOverload)
+        and target.name() in _KDA_FORWARD_OP_NAMES
     )
 
 
@@ -83,7 +111,7 @@ def _is_splash_output(node: torch.fx.Node) -> bool:
         and node.target is operator.getitem
         and node.args[1] == 0
         and isinstance(node.args[0], torch.fx.Node)
-        and _is_splash_forward_op(node.args[0].target)
+        and _is_attention_kernel(node.args[0].target)
     )
 
 
@@ -151,7 +179,7 @@ def apply_expert_all_gathers_under_splash(gm: torch.fx.GraphModule) -> torch.fx.
     if not barriers:
         raise ValueError(
             "expert_all_gathers_under_splash found no layer with both gathered "
-            "MoE weights and a Splash attention output"
+            "MoE weights and a Splash or KDA attention output"
         )
     gm.graph.lint()
     gm.recompile()
