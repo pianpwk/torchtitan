@@ -4,6 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+"""Quantile balancing for Kimi K3's MoE router (K3 report sec. 2.3.3).
+
+Upstream's implementation (pytorch/torchtitan#4577, f8bb599a7), which the fork
+predates, with the fork deltas only. TODO: drop this file once the fork rebases
+onto upstream's ``common/moe``.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,12 +18,16 @@ from dataclasses import dataclass
 import spmd_types as spmd
 
 import torch
+import torch_remat as remat
 from torch import nn
 
 from torchtitan.components.optimizer import OptimizersContainer
 from torchtitan.distributed import ParallelDims
-from torchtitan.models.common.activation import Sigmoid
+
+# Before `torchtitan.models.kimi_k3`, which imports the CUDA-only `attn_gym`.
+from torchtitan.experiments.tpu import attn_gym_stub  # pylint: disable=unused-import
 from torchtitan.models.common.moe import TokenChoiceTopKRouter
+from torchtitan.models.kimi_k3.moe import KimiLatentMoE
 from torchtitan.protocols.module import Module
 
 
@@ -29,7 +40,7 @@ class QuantileBalancedTopKRouter(TokenChoiceTopKRouter):
 
     def __init__(self, config: Config):
         super().__init__(config)
-        if not isinstance(self.score_func, Sigmoid):
+        if self.score_func != "sigmoid":
             raise ValueError("Quantile balancing requires sigmoid router scores.")
         if self._debug_force_load_balance:
             raise ValueError(
@@ -64,12 +75,14 @@ class QuantileBalancedTopKRouter(TokenChoiceTopKRouter):
             dim=-1,
             sorted=True,
         )
-        self.quantile_balancer.observe(
-            scores_TE,
-            topk_plus_one_scores[:, self.top_k :],
-            expert_bias_E,
-            padding_mask_T,
-        )
+        # Full remat replays this forward in the backward; observe once.
+        if not remat.is_recomputing():
+            self.quantile_balancer.observe(
+                scores_TE,
+                topk_plus_one_scores[:, self.top_k :],
+                expert_bias_E,
+                padding_mask_T,
+            )
         return topk_plus_one_expert_ids[:, : self.top_k].contiguous()
 
 
@@ -126,6 +139,9 @@ class QuantileBalancer(Module):
                 (required_bias_TE - lower_bound) / bin_width
             ).to(torch.int64)
             bin_indices_ET = bin_indices_TE.clamp_(0, self.num_bins - 1).transpose(0, 1)
+            # TODO: inside the compiled TPU step this in-place write relies on
+            # google-pytorch/torch_tpu#6203 (in-place writes to graph inputs are
+            # written back); without it the histogram stays zero.
             self.required_bias_histogram_EB.scatter_add_(
                 1,
                 bin_indices_ET,
@@ -171,13 +187,49 @@ class QuantileBalancer(Module):
             )
 
 
+class QuantileBalancedKimiLatentMoE(KimiLatentMoE):
+    """``KimiLatentMoE`` whose expert bias is set by quantile balancing."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(KimiLatentMoE.Config):
+        pass
+
+    def __init__(self, config: Config):
+        if config.load_balance_coeff is not None:
+            raise ValueError(
+                "KimiLatentMoE cannot combine sign-based and quantile balancing."
+            )
+        if not isinstance(config.router, QuantileBalancedTopKRouter.Config):
+            raise ValueError(
+                "QuantileBalancedKimiLatentMoE needs a QuantileBalancedTopKRouter,"
+                f" got {type(config.router).__qualname__}"
+            )
+        super().__init__(config)
+        del self.expert_bias_E
+        self.register_buffer(
+            "expert_bias_E",
+            torch.zeros(config.num_experts, dtype=torch.float32),
+            persistent=True,
+        )
+
+    def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
+        if buffer_device is None:
+            buffer_device = self.tokens_per_expert_E.device
+        super()._init_self_buffers(buffer_device=buffer_device)
+        with torch.device(buffer_device):
+            self.expert_bias_E = torch.zeros(
+                self.router.num_experts,
+                dtype=torch.float32,
+            )
+
+
 def register_moe_quantile_balancing_hook(
     optimizers: OptimizersContainer,
     model_parts: list[nn.Module],
     parallel_dims: ParallelDims,
 ) -> None:
     """Update quantile-balanced expert biases before each optimizer step."""
-    from torchtitan.models.common.moe import MoE, QuantileBalancedTopKRouter
+    from torchtitan.models.common.moe import MoE
 
     moe_layers: list[tuple[MoE, QuantileBalancedTopKRouter]] = []
     for model_part in model_parts:
@@ -229,6 +281,6 @@ def register_moe_quantile_balancing_hook(
             )
             expert_bias_E.copy_(next_expert_bias_E)
             quantile_balancer.required_bias_histogram_EB.zero_()
-            router.tokens_per_expert_E.zero_()
+            moe.tokens_per_expert_E.zero_()
 
     optimizers.register_step_pre_hook(lambda *args, **kwargs: _update_expert_bias())
