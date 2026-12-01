@@ -4,6 +4,8 @@ The ``tokamax_kda_attention`` override swaps every ``KDA`` layer for ``TpuKDA``.
 ``TpuKDA`` / ``TpuInnerKDA`` copy upstream's forwards because upstream passes
 documents as ``cu_seqlens``, whose shape is dynamic; here documents become
 static ``[B, S]`` segment ids derived from ``positions``.
+The output norm is upstream's ``KimiRMSNormGated`` or, by config type,
+``PallasGatedHeadRMSNorm``; the short conv is always XLA.
 TODO: drop the copied forwards once upstream passes static segment ids.
 """
 
@@ -20,6 +22,7 @@ from torchtitan.config.override import derive, override
 # Before `torchtitan.models.kimi_k3`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu import attn_gym_stub  # pylint: disable=unused-import
 from torchtitan.experiments.tpu.components import unflatten_shim
+from torchtitan.experiments.tpu.kernels.rms_norm_gated import rms_norm_gated
 from torchtitan.experiments.tpu.qwen3_5.gated_delta import causal_conv_silu, per_row_segment_ids
 from torchtitan.experiments.tpu.qwen3_5.tokamax_gated_delta import (
     MIN_NUM_SEGMENTS,
@@ -30,7 +33,7 @@ from torchtitan.experiments.tpu.qwen3_5.tokamax_gated_delta import (
     tokamax_kda_import_error,
 )
 from torchtitan.models.common.attention import segment_ids_from_positions
-from torchtitan.models.kimi_k3.kda import InnerKDA, KDA, KDAKernel
+from torchtitan.models.kimi_k3.kda import InnerKDA, KDA, KDAKernel, KimiRMSNormGated
 
 # Shape suffixes:
 # T = packed tokens, B = rows, S = tokens per row, D = model dimension,
@@ -196,7 +199,8 @@ class TokamaxKDAKernel(KDAKernel):
 
   # Documents past `num_segments(seq_len)` (`max_num_segments` when set) in a
   # row are merged into the last one, so the conv and the recurrence state
-  # leak across them. Qwen3.5's Tokamax path has the same limitation.
+  # leak across them. Qwen3.5's Tokamax path has the same limitation;
+  # `fused_kda.FusedKDAKernel` keeps every document apart.
   def num_segments(self, seq_len: int) -> int:
     """Documents per ``seq_len``-token row kept apart."""
     if self.max_num_segments is not None:
@@ -260,6 +264,28 @@ class TokamaxKDAKernel(KDAKernel):
         )
     ]
     return _kda_fwd_res(*inputs, max_num_segments)[0]
+
+
+class PallasGatedHeadRMSNorm(KimiRMSNormGated):
+  """``KimiRMSNormGated`` as one Pallas pass per direction on ``[T, H * V]``.
+
+  Left to XLA, the norm fuses into the ``output_proj`` / ``output_gate`` GEMMs
+  (57-65% of peak instead of ~77%). Same fp32 math; not verified bitwise
+  (dweight summation order).
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(KimiRMSNormGated.Config):
+    pass
+
+  def forward(self, x_THV: torch.Tensor, gate_THV: torch.Tensor) -> torch.Tensor:
+    return rms_norm_gated(
+        x_THV.flatten(-2),
+        gate_THV.flatten(-2),
+        self.weight,
+        self.eps,
+        gate_activation="sigmoid",
+    ).view_as(x_THV)
 
 
 class TpuInnerKDA(InnerKDA):
@@ -372,6 +398,38 @@ class TpuKDA(KDA):
     )
 
 
+def tpu_kda_config(
+    cfg: KDA.Config,
+    kernel: type[KDAKernel.Config],
+    *,
+    output_norm: type[KimiRMSNormGated.Config],
+    **kernel_fields,
+) -> TpuKDA.Config:
+  """``TpuKDA.Config`` for an upstream ``KDA.Config`` with these modules.
+
+  ``kernel`` and ``output_norm`` are derived from upstream's configs
+  (``kernel_fields`` set on the kernel).
+  """
+  inner = cfg.inner_kda
+  if not isinstance(inner, InnerKDA.Config) or not isinstance(
+      inner.kernel, KDAKernel.Config
+  ):
+    raise ValueError(
+        "TPU KDA overrides expect upstream InnerKDA / KDAKernel configs,"
+        f" got {type(inner).__name__}"
+    )
+  return derive(
+      cfg,
+      TpuKDA.Config,
+      inner_kda=derive(
+          inner,
+          TpuInnerKDA.Config,
+          kernel=derive(inner.kernel, kernel, **kernel_fields),
+      ),
+      output_norm=derive(cfg.output_norm, output_norm),
+  )
+
+
 @override(
     target=KDA.Config,
     exact=True,
@@ -382,26 +440,33 @@ def tokamax_kda_attention(
 ) -> TpuKDA.Config:
   """``TpuKDA.Config`` with ``TokamaxKDAKernel`` for an upstream ``KDA.Config``.
 
-  ``max_num_segments``: see ``TokamaxKDAKernel.Config``.
+  The reference output norm. ``max_num_segments``: see
+  ``TokamaxKDAKernel.Config``.
   """
-  inner = cfg.inner_kda
-  if not isinstance(inner, InnerKDA.Config) or not isinstance(
-      inner.kernel, KDAKernel.Config
-  ):
-    raise ValueError(
-        "tokamax_kda_attention expects upstream InnerKDA / KDAKernel configs,"
-        f" got {type(inner).__name__}"
-    )
-  return derive(
+  return tpu_kda_config(
       cfg,
-      TpuKDA.Config,
-      inner_kda=derive(
-          inner,
-          TpuInnerKDA.Config,
-          kernel=derive(
-              inner.kernel,
-              TokamaxKDAKernel.Config,
-              max_num_segments=max_num_segments,
-          ),
-      ),
+      TokamaxKDAKernel.Config,
+      output_norm=KimiRMSNormGated.Config,
+      max_num_segments=max_num_segments,
+  )
+
+
+@override(
+    target=KDA.Config,
+    exact=True,
+    description=(
+        "Run Kimi K3's KDA layers with Tokamax's TPU kernels and the Pallas"
+        " output norm."
+    ),
+)
+def tokamax_kda_attention_pallas_norm(
+    cfg: KDA.Config, *, max_num_segments: int | None = None
+) -> TpuKDA.Config:
+  """``tokamax_kda_attention`` with ``PallasGatedHeadRMSNorm`` (an option; use
+  it in its place)."""
+  return tpu_kda_config(
+      cfg,
+      TokamaxKDAKernel.Config,
+      output_norm=PallasGatedHeadRMSNorm.Config,
+      max_num_segments=max_num_segments,
   )
