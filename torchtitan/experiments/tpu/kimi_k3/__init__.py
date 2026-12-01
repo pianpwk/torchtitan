@@ -131,7 +131,7 @@ _TINY_FSDP_PLACEMENTS = {
     (KDA, "dt_bias"): Replicate(),  # [H, K]
 }
 
-# K3 widths at FSDP 256 to 1024 (Kimi-K3 on 8x8x8 at FSDP 1024).
+# K3 widths at FSDP 256 to 1024 (Kimi-K3 at 1024, k3_half47_e896 at 512).
 _K3_LARGE_FSDP_PLACEMENTS = {
     **_RESIDUAL_PROJ_FSDP_PLACEMENTS,
     (KDA, "beta.weight"): Shard(1),  # [H, D]
@@ -149,6 +149,71 @@ _K3_LARGE_FSDP_PLACEMENTS = {
 }
 
 
+def _k3_slice(
+    num_experts: int,
+    num_layers: int = 3,
+    full_attention_layers: set[int] | None = None,
+) -> KimiK3Model.Config:
+  """K3 layers at the released widths, for comm / memory benchmarks.
+
+  Three layers by default (KDA + dense FFN, KDA + LatentMoE, gated MLA +
+  LatentMoE); with more layers, MLA at every fourth layer (3, 7, ...) unless
+  ``full_attention_layers`` lists them. The expert count sets the experts per
+  EP rank (448 over EP8 or 896 over EP16: 56 per core). No expert-bias
+  balancing: the recipes force balanced round-robin routing
+  (``debug.moe_force_load_balance``), so capacity factor 1.0 drops nothing.
+  Not for training.
+  """
+  dim = 7168
+  # pylint: disable-next=protected-access
+  cfg = upstream_kimi_k3._kimi_k3_config(
+      dim=dim,
+      vocab_size=163840,
+      num_layers=num_layers,
+      full_attention_layers=(
+          full_attention_layers
+          if full_attention_layers is not None
+          else {2} if num_layers == 3 else set(range(3, num_layers, 4))
+      ),
+      attn_res_block_size=12,
+      num_heads=96,
+      q_lora_rank=1536,
+      kv_lora_rank=512,
+      qk_nope_head_dim=128,
+      qk_rope_head_dim=64,
+      v_head_dim=128,
+      kda_head_dim=128,
+      conv_kernel_size=4,
+      dense_hidden_dim=33792,
+      latent_dim=3584,
+      expert_hidden_dim=3072,
+      num_experts=num_experts,
+      top_k=16,
+      num_shared_experts=2,
+      vision_encoder=None,  # pytype: disable=wrong-arg-types
+      attn_backend="flex",
+  )
+  for layer in cfg.layers:
+    if layer.moe is not None:
+      layer.moe.load_balance_coeff = None
+  return cfg
+
+
+# K3 widths at FSDP 64 to 128 (the slice / deep8 flavors).
+_K3_WIDTH_FSDP_PLACEMENTS = {
+    **_RESIDUAL_PROJ_FSDP_PLACEMENTS,
+    (KDA, "beta.weight"): Shard(1),  # [H, D]
+    (KDA, "A_log"): Replicate(),  # [H]
+    (KDA, "dt_bias"): Replicate(),  # [H, K]
+    (KimiMLAAttention, "wq_a.weight"): Shard(1),  # [q_lora_rank, D]
+    (KimiMLAAttention, "wkv_a.weight"): Shard(1),  # [kv_lora_rank + rope, D]
+    (KimiMLAAttention, "q_norm.weight"): Replicate(),  # [q_lora_rank]
+    (KimiMLAAttention, "kv_norm.weight"): Replicate(),  # [kv_lora_rank]
+    (KimiLatentMoE, "router.gate.weight"): Shard(1),  # [E, D]
+    (KimiLatentMoE, "routed_down.weight"): Shard(1),  # [latent, D]
+    (KimiLatentMoE, "routed_norm.weight"): Replicate(),  # [latent]
+}
+
 # flavor -> (config builder, max context length, TPU GraphTrainer SimpleFSDP
 # placements; see graph_trainer/kimi_k3.py)
 kimi_k3_tpu_configs = {
@@ -156,6 +221,31 @@ kimi_k3_tpu_configs = {
     "tiny": (_tiny, 4096, _TINY_FSDP_PLACEMENTS),
     # Full K3 at 4096 tokens (8x8x8 x ring: FSDP 1024, EP16).
     "Kimi-K3": (_kimi_k3, 4096, _K3_LARGE_FSDP_PLACEMENTS),
+    # Benchmark flavors (_k3_slice). K3 widths, 3 layers: 56 experts per core
+    # on EP8 (4x4x4 x ring) or fewer experts for small slices.
+    "k3_slice_e448": (lambda: _k3_slice(448), 4096, _K3_WIDTH_FSDP_PLACEMENTS),
+    "k3_slice_e64": (lambda: _k3_slice(64), 4096, _K3_WIDTH_FSDP_PLACEMENTS),
+    # 896 experts: 56 per core on EP16; these placements cover FSDP <= 128.
+    "k3_slice_e896": (lambda: _k3_slice(896), 4096, _K3_WIDTH_FSDP_PLACEMENTS),
+    # Eight layers in K3's KDA:MLA mix (MLA at 3 and 7).
+    "k3_deep8_e448": (
+        lambda: _k3_slice(448, num_layers=8),
+        4096,
+        _K3_WIDTH_FSDP_PLACEMENTS,
+    ),
+    "k3_deep8_e896": (
+        lambda: _k3_slice(896, num_layers=8),
+        4096,
+        _K3_WIDTH_FSDP_PLACEMENTS,
+    ),
+    # Half of K3's depth: MLA at range(3, 46, 4) plus layer 46; FSDP 512.
+    "k3_half47_e896": (
+        lambda: _k3_slice(
+            896, num_layers=47, full_attention_layers=set(range(3, 46, 4)) | {46}
+        ),
+        4096,
+        _K3_LARGE_FSDP_PLACEMENTS,
+    ),
 }
 
 
