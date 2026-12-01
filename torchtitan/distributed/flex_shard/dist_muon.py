@@ -531,7 +531,7 @@ class DistMuon(Optimizer):
             ):
                 changed_parameter_storage_fqn = compute_layout.fqn
 
-            grad = compute_layout.param.grad
+            grad = self._gradient_in_parameter_layout(compute_layout)
             if grad is None:
                 missing_gradients.append(compute_layout.fqn)
             elif not isinstance(grad, DTensor) or not self._has_storage_layout(
@@ -569,6 +569,39 @@ class DistMuon(Optimizer):
             for compute_layout, grad in gradients:
                 self._momentum(compute_layout, grad)
             self._first_step_validated = True
+
+    @staticmethod
+    def _gradient_in_parameter_layout(
+        compute_layout: _ParameterComputeLayout,
+    ) -> Tensor | None:
+        """The parameter's gradient, copied into its contiguous local layout
+        when the local gradient is a non-contiguous view of it.
+
+        A SimpleFSDP parameter sharded on dim 1 (e.g. K3 routed experts whose
+        local expert count does not divide expert FSDP) gets its
+        reduce-scattered gradient from the compiled TPU step as a permuted,
+        non-contiguous view of a dim-0-scattered buffer; DistMuon requires the
+        parameter's exact storage layout. DTensor.contiguous() would be a
+        no-op here: the gradient's global stride already equals the
+        parameter's, only its local shard is permuted.
+        """
+        param = compute_layout.param
+        grad = param.grad
+        if (
+            isinstance(grad, DTensor)
+            and not grad.to_local().is_contiguous()
+            and param.to_local().is_contiguous()
+        ):
+            grad = DTensor.from_local(
+                grad.to_local().contiguous(),
+                grad.device_mesh,
+                grad.placements,
+                run_check=False,
+                shape=param.shape,
+                stride=param.stride(),
+            )
+            param.grad = grad
+        return grad
 
     @staticmethod
     def _has_storage_layout(
