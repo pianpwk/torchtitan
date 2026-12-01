@@ -256,6 +256,7 @@ class DistMuon(Optimizer):
             "adjust_lr_fn": adjust_lr_fn,
         }
         self._first_step_validated = False
+        self._momenta_and_decay_applied = False
         self._param_groups_frozen = False
         super().__init__(_normalize_param_groups(params), defaults)
         self._validate_groups()
@@ -297,15 +298,46 @@ class DistMuon(Optimizer):
                 loss = closure()
 
         self._preflight_step()
-        self._redistribution_runtime.run(
-            self._bucket_plans,
-            local_tensor_spec=self._local_tensor_spec,
-            prepare=self._prepare_local,
-            compute=self._compute_update,
-            finalize=self._apply_update,
-        )
+        self._update_momenta_and_decay_parameters()
+        try:
+            self._redistribution_runtime.run(
+                self._bucket_plans,
+                local_tensor_spec=self._local_tensor_spec,
+                prepare=self._prepare_local,
+                compute=self._compute_update,
+                finalize=self._apply_updates,
+            )
+        finally:
+            self._momenta_and_decay_applied = False
         self._redistribution_runtime.release_buffers()
         return loss
+
+    def _update_momenta_and_decay_parameters(self) -> None:
+        """Update every momentum and apply weight decay to every parameter,
+        with one foreach op each, before the buckets run.
+
+        The per-item callbacks would otherwise issue both as two small ops per
+        local tensor (~2,400 at K3 full93), which on TPU eager are separate,
+        host-dispatch bound programs. Same elementwise arithmetic and order per
+        parameter: decay before the update, momentum before the Muon input.
+        """
+        (group,) = self.param_groups
+        grads, momenta, params = [], [], []
+        for compute_layout in self._parameter_compute_layouts:
+            grad, momentum, momentum_state, _group = self._local_gradient_and_momentum(
+                compute_layout
+            )
+            local_param = compute_layout.param.to_local()
+            if compute_layout.storage_is_compute_ready:
+                local_param = local_param.detach()
+            grads.append(grad)
+            momenta.append(momentum)
+            params.append(local_param)
+            torch.autograd.graph.increment_version(momentum_state)
+        if grads:
+            torch._foreach_lerp_(momenta, grads, 1 - group["momentum"])
+            torch._foreach_mul_(params, 1 - group["lr"] * group["weight_decay"])
+        self._momenta_and_decay_applied = True
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
         if self._param_groups_frozen:
@@ -654,19 +686,46 @@ class DistMuon(Optimizer):
         return local_grad, local_momentum, momentum_state, group
 
     def _prepare_local(
-        self, compute_layout: _ParameterComputeLayout, out: Tensor
-    ) -> None:
-        grad, momentum, momentum_state, group = self._local_gradient_and_momentum(
-            compute_layout
-        )
-        _prepare_muon_input(
-            grad,
-            momentum,
-            momentum=group["momentum"],
-            nesterov=group["nesterov"],
-            out=out,
-        )
-        torch.autograd.graph.increment_version(momentum_state)
+        self,
+        compute_layouts: Sequence[_ParameterComputeLayout],
+        outs: Sequence[Tensor] | None,
+    ) -> Sequence[Tensor]:
+        """Update momenta (unless already updated) and return the Muon inputs:
+        written into ``outs`` per item when given, else new tensors from one
+        foreach op per param group (a per-item op is a program per item on
+        TorchTPU eager)."""
+        grads: list[Tensor] = []
+        momenta: list[Tensor] = []
+        indices_by_group: dict[int, list[int]] = {}
+        for index, compute_layout in enumerate(compute_layouts):
+            grad, momentum, momentum_state, _group = self._local_gradient_and_momentum(
+                compute_layout
+            )
+            grads.append(grad)
+            momenta.append(momentum)
+            torch.autograd.graph.increment_version(momentum_state)
+            indices_by_group.setdefault(compute_layout.group_index, []).append(index)
+        prepared: list[Tensor] = list(outs) if outs is not None else momenta[:]
+        for group_index, indices in indices_by_group.items():
+            group = self.param_groups[group_index]
+            group_grads = [grads[i] for i in indices]
+            group_momenta = [momenta[i] for i in indices]
+            if not self._momenta_and_decay_applied:
+                torch._foreach_lerp_(group_momenta, group_grads, 1 - group["momentum"])
+            if outs is not None:
+                for i in indices:
+                    if group["nesterov"]:
+                        torch.lerp(grads[i], momenta[i], group["momentum"], out=outs[i])
+                    else:
+                        outs[i].copy_(momenta[i])
+            elif group["nesterov"]:
+                for i, value in zip(
+                    indices,
+                    torch._foreach_lerp(group_grads, group_momenta, group["momentum"]),
+                    strict=True,
+                ):
+                    prepared[i] = value
+        return prepared
 
     def _compute_update(
         self, compute_layout: _ParameterComputeLayout, compute: Tensor
@@ -697,25 +756,49 @@ class DistMuon(Optimizer):
         if staged is not compute:
             compute.copy_(staged, non_blocking=False)
 
-    def _apply_update(
-        self, compute_layout: _ParameterComputeLayout, direction: Tensor
+    def _apply_updates(
+        self,
+        compute_layouts: Sequence[_ParameterComputeLayout],
+        directions: Sequence[Tensor],
     ) -> None:
-        group = self._group(compute_layout)
-        local_param = compute_layout.param.to_local()
-        if compute_layout.storage_is_compute_ready:
-            local_param = local_param.detach()
-        row_scale = self._direction_row_scale_by_fqn.get(compute_layout.fqn)
-        if row_scale is not None:
-            direction.mul_(row_scale)
-        _apply_muon_update(
-            local_param,
-            direction,
-            lr=group["lr"],
-            weight_decay=group["weight_decay"],
-            adjust_lr_fn=group["adjust_lr_fn"],
-            compute_matrix_shape=compute_layout.lr_reference_shape,
-        )
-        torch.autograd.graph.increment_version(compute_layout.param)
+        """Apply a bucket's directions (and weight decay unless already applied)
+        with one foreach op per (param group, adjusted LR).
+
+        Per-parameter ops are separate programs on TorchTPU eager, and one that
+        reads a view of a received buffer is specialized on the view's offset:
+        K3 full93 at FSDP1024 ran ~1,000 distinct such executables per step.
+        """
+        updates: dict[tuple[int, float], tuple[list[Tensor], list[Tensor]]] = {}
+        decayed: dict[int, list[Tensor]] = {}
+        for compute_layout, direction in zip(compute_layouts, directions, strict=True):
+            group = self._group(compute_layout)
+            local_param = compute_layout.param.to_local()
+            if compute_layout.storage_is_compute_ready:
+                local_param = local_param.detach()
+            row_scale = self._direction_row_scale_by_fqn.get(compute_layout.fqn)
+            if row_scale is not None:
+                # Out of place: an in-place write into a view of a received
+                # buffer rewrites the whole buffer on TorchTPU eager.
+                direction = direction * row_scale
+            if not self._momenta_and_decay_applied and group["weight_decay"]:
+                decayed.setdefault(compute_layout.group_index, []).append(local_param)
+            key = (
+                compute_layout.group_index,
+                _adjust_muon_learning_rate(
+                    group["lr"],
+                    group["adjust_lr_fn"],
+                    compute_layout.lr_reference_shape,
+                ),
+            )
+            params, deltas = updates.setdefault(key, ([], []))
+            params.append(local_param)
+            deltas.append(direction)
+            torch.autograd.graph.increment_version(compute_layout.param)
+        for group_index, params in decayed.items():
+            group = self.param_groups[group_index]
+            torch._foreach_mul_(params, 1 - group["lr"] * group["weight_decay"])
+        for (_, adjusted_lr), (params, deltas) in updates.items():
+            torch._foreach_add_(params, deltas, alpha=-adjusted_lr)
 
     @staticmethod
     def _local_tensor_spec(
@@ -1578,10 +1661,16 @@ def _resolve_storage_to_compute_transition(
         normalized_target_sharding_by_storage_mesh_axis,
         tuple(applicable_compute_shardings_by_storage_mesh_axis),
     )
+    # An owned axis needs a transport only if storage shards the tensor on it.
+    # Where storage replicates it, every rank already holds the whole tensor
+    # and updates it locally: an owner would have to send its update back to
+    # every rank, and on TPU equal splits pad every pair of the bucket's
+    # all-to-all to that whole tensor.
     active_owned_storage_mesh_axes = tuple(
         storage_mesh_axis
         for storage_mesh_axis in applicable_owned_storage_mesh_axes
         if param.device_mesh.size(storage_mesh_axis) > 1
+        and type(param.placements[storage_mesh_axis]) is not Replicate
     )
     transport_mesh_axes = tuple(
         sorted(set(changed_storage_mesh_axes).union(active_owned_storage_mesh_axes))
@@ -1819,28 +1908,6 @@ def _adjust_muon_learning_rate(
     return lr * ratio
 
 
-def _prepare_muon_input(
-    gradient: Tensor,
-    momentum_buffer: Tensor,
-    *,
-    momentum: float,
-    nesterov: bool,
-    out: Tensor,
-) -> Tensor:
-    """Update momentum and prepare the Tensor passed to Muon computation."""
-    momentum_buffer.lerp_(gradient, 1 - momentum)
-    if nesterov:
-        torch.lerp(
-            gradient,
-            momentum_buffer,
-            momentum,
-            out=out,
-        )
-    else:
-        out.copy_(momentum_buffer)
-    return out
-
-
 def _compute_muon_direction(
     prepared: Tensor,
     *,
@@ -1929,26 +1996,6 @@ def _direction_row_scale(
     return torch.tensor(scales, dtype=torch.float32, device=local.device).view(
         -1, *([1] * (local.ndim - 1))
     )
-
-
-def _apply_muon_update(
-    parameter: Tensor,
-    direction: Tensor,
-    *,
-    lr: float,
-    weight_decay: float,
-    adjust_lr_fn: str | None,
-    compute_matrix_shape: torch.Size | tuple[int, ...],
-) -> Tensor:
-    """Apply decoupled weight decay and a computed Muon direction."""
-    adjusted_lr = _adjust_muon_learning_rate(
-        lr,
-        adjust_lr_fn,
-        compute_matrix_shape,
-    )
-    parameter.mul_(1 - lr * weight_decay)
-    parameter.add_(direction, alpha=-adjusted_lr)
-    return parameter
 
 
 def _zeropower_via_newtonschulz(

@@ -99,7 +99,24 @@ def _reserve_tensor(
     return tensor
 
 
-def _reserved_view(tensor: Tensor | None, numel: int) -> Tensor:
+def _fresh_buffers(device: torch.device) -> bool:
+    """Whether buffers are built fresh per use instead of viewing reserved storage.
+
+    TorchTPU eager runs each write into a slice of a large reserved buffer as
+    its own program over the whole buffer (K3 full93 at FSDP1024: 1.5 s of
+    pack / unpack copies per step for five deep8 buckets), while packing with
+    one concatenation and unpacking from views touches only the payload.
+    """
+    return device.type == "tpu"
+
+
+def _reserved_view(
+    reserved: _ReservedBuffers, name: str, numel: int, key: _BufferKey
+) -> Tensor:
+    device, dtype = key
+    if _fresh_buffers(device):
+        return torch.empty(numel, dtype=dtype, device=device)
+    tensor = getattr(reserved, name)
     assert tensor is not None and tensor.numel() >= numel
     return tensor[:numel]
 
@@ -200,6 +217,9 @@ class _BufferSlot:
     def allocate(self) -> None:
         """Regrow cached tensors on the current caller stream before use."""
         for tensor in self._tensors:
+            if _fresh_buffers(tensor.device):
+                # Fresh buffers per use (see _fresh_buffers).
+                continue
             size = tensor.numel() * tensor.element_size()
             if (storage := tensor.untyped_storage()).nbytes() != size:
                 storage.resize_(size)
@@ -207,6 +227,8 @@ class _BufferSlot:
     def release(self) -> None:
         """Free accelerator storage, retaining host storage and tensor metadata."""
         for tensor in self._tensors:
+            if _fresh_buffers(tensor.device):
+                continue
             if (
                 tensor.device.type != "cpu"
                 and (storage := tensor.untyped_storage()).nbytes()
@@ -218,21 +240,36 @@ class _BufferSlot:
     ) -> tuple[Tensor, Tensor]:
         to_compute = plan.storage_to_compute_schedule
         to_storage = plan.compute_to_storage_schedule
-        reserved = self.buffers[(plan.device, plan.compute_dtype)]
+        key = (plan.device, plan.compute_dtype)
+        reserved = self.buffers[key]
+        if _fresh_buffers(plan.device):
+            # Fresh buffers carry only the storage -> compute exchange (the
+            # send buffer is built by concatenation), sized exactly so that
+            # _received_region can view the received buffer as whole rows.
+            received = torch.empty(
+                to_compute.output_buffer_numel,
+                dtype=plan.compute_dtype,
+                device=plan.device,
+            )
+            return received, received
         return (
             _reserved_view(
-                reserved.storage_exchange,
+                reserved,
+                "storage_exchange",
                 max(
                     to_compute.input_buffer_numel,
                     to_storage.output_buffer_numel,
                 ),
+                key,
             ),
             _reserved_view(
-                reserved.compute_exchange,
+                reserved,
+                "compute_exchange",
                 max(
                     to_compute.output_buffer_numel,
                     plan.compute_to_storage_offset + to_storage.input_buffer_numel,
                 ),
+                key,
             ),
         )
 
@@ -243,8 +280,10 @@ class _BufferSlot:
         dtype: torch.dtype,
         device: torch.device,
     ) -> Tensor:
-        reserved = self.buffers[(device, dtype)]
-        return _reserved_view(reserved.compute_scratch, math.prod(shape)).view(shape)
+        key = (device, dtype)
+        return _reserved_view(
+            self.buffers[key], "compute_scratch", math.prod(shape), key
+        ).view(shape)
 
     def storage_partition_buffer(
         self,
@@ -253,8 +292,10 @@ class _BufferSlot:
         dtype: torch.dtype,
         device: torch.device,
     ) -> Tensor:
-        reserved = self.buffers[(device, dtype)]
-        return _reserved_view(reserved.storage_scratch, math.prod(shape)).view(shape)
+        key = (device, dtype)
+        return _reserved_view(
+            self.buffers[key], "storage_scratch", math.prod(shape), key
+        ).view(shape)
 
 
 @dataclass(slots=True)
@@ -276,6 +317,9 @@ class _BucketWork(Generic[_ItemT]):
     slot: _PipelineSlot
     storage_buffer: Tensor
     compute_fragment_buffer: Tensor
+    # Fresh buffers only: the compute -> storage send buffer, built on its own
+    # instead of over the consumed received fragments (see _packed_buffer).
+    returned_fragment_buffer: Tensor | None = None
 
 
 # Accelerators use the public torch.accelerator / torch.Stream / torch.Event
@@ -479,9 +523,11 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         local_tensor_spec: Callable[
             [_ItemT], tuple[torch.Size, torch.dtype, torch.device]
         ],
-        prepare: Callable[[_ItemT, Tensor], None],
+        prepare: Callable[
+            [Sequence[_ItemT], Sequence[Tensor] | None], Sequence[Tensor]
+        ],
         compute: Callable[[_ItemT, Tensor], None],
-        finalize: Callable[[_ItemT, Tensor], None],
+        finalize: Callable[[Sequence[_ItemT], Sequence[Tensor]], None],
     ) -> None:
         context = self._context
         caller = _current_stream(self._device)
@@ -612,7 +658,9 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         slot: _PipelineSlot,
         context: _CommunicationContext,
         *,
-        prepare: Callable[[_ItemT, Tensor], None],
+        prepare: Callable[
+            [Sequence[_ItemT], Sequence[Tensor] | None], Sequence[Tensor]
+        ],
     ) -> _BucketWork[_ItemT]:
         transfer = context.transfer_stream
         with _use_stream(transfer, context.device):
@@ -620,13 +668,20 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                 storage_buffer,
                 compute_fragment_buffer,
             ) = slot.buffers.communication_buffers(plan)
-            work = _BucketWork(plan, slot, storage_buffer, compute_fragment_buffer)
-            _prepare_redistributed(
+            pieces = _prepare_redistributed(
                 plan,
                 slot.buffers,
-                storage_buffer,
+                None if _fresh_buffers(plan.device) else storage_buffer,
                 prepare=prepare,
             )
+            if pieces is not None:
+                storage_buffer = _packed_buffer(
+                    pieces,
+                    plan.storage_to_compute_schedule.input_buffer_numel,
+                    dtype=plan.compute_dtype,
+                    device=plan.device,
+                )
+            work = _BucketWork(plan, slot, storage_buffer, compute_fragment_buffer)
             _execute_packed_all_to_all(
                 plan.storage_to_compute_schedule,
                 output=compute_fragment_buffer,
@@ -645,9 +700,11 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         local_tensor_spec: Callable[
             [_ItemT], tuple[torch.Size, torch.dtype, torch.device]
         ],
-        prepare: Callable[[_ItemT, Tensor], None],
+        prepare: Callable[
+            [Sequence[_ItemT], Sequence[Tensor] | None], Sequence[Tensor]
+        ],
         compute: Callable[[_ItemT, Tensor], None],
-        finalize: Callable[[_ItemT, Tensor], None],
+        finalize: Callable[[Sequence[_ItemT], Sequence[Tensor]], None],
     ) -> None:
         with _use_stream(caller_stream, context.device):
             _BucketedRedistributionRuntime._compute_without_redistribution(
@@ -671,17 +728,28 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         work: _BucketWork[_ItemT],
         context: _CommunicationContext,
         *,
-        finalize: Callable[[_ItemT, Tensor], None],
+        finalize: Callable[[Sequence[_ItemT], Sequence[Tensor]], None],
     ) -> None:
         transfer = context.transfer_stream
         with _use_stream(transfer, context.device):
             transfer.wait_event(work.slot.compute_done)
+            returned = work.returned_fragment_buffer
+            if returned is not None:
+                # Fresh buffers: receive into a new buffer rather than over
+                # the storage -> compute send buffer.
+                work.storage_buffer = torch.empty(
+                    work.plan.compute_to_storage_schedule.output_buffer_numel,
+                    dtype=work.plan.compute_dtype,
+                    device=work.plan.device,
+                )
+            else:
+                returned = work.compute_fragment_buffer[
+                    work.plan.compute_to_storage_offset :
+                ]
             _execute_packed_all_to_all(
                 work.plan.compute_to_storage_schedule,
                 output=work.storage_buffer,
-                input=work.compute_fragment_buffer[
-                    work.plan.compute_to_storage_offset :
-                ],
+                input=returned,
             )
             _finalize_redistributed(work, work.slot.buffers, finalize=finalize)
             work.slot.done.record(transfer)
@@ -698,27 +766,89 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         local_tensor_spec: Callable[
             [_ItemT], tuple[torch.Size, torch.dtype, torch.device]
         ],
-        prepare: Callable[[_ItemT, Tensor], None],
+        prepare: Callable[
+            [Sequence[_ItemT], Sequence[Tensor] | None], Sequence[Tensor]
+        ],
         compute: Callable[[_ItemT, Tensor], None],
-        finalize: Callable[[_ItemT, Tensor], None],
+        finalize: Callable[[Sequence[_ItemT], Sequence[Tensor]], None],
     ) -> None:
         for item in items:
             shape, dtype, device = local_tensor_spec(item)
             prepared = slot.compute_buffer(shape, dtype=dtype, device=device)
-            prepare(item, prepared)
+            prepare((item,), (prepared,))
             compute(item, prepared)
-            finalize(item, prepared)
+            finalize((item,), (prepared,))
+
+
+def _packed_buffer(
+    pieces: list[tuple[int, Tensor]],
+    numel: int,
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> Tensor:
+    """A flat ``dtype`` send buffer from (offset, flat source) pieces, zeros
+    elsewhere, built with one concatenation instead of one slice write per
+    piece (see _fresh_buffers). The conversion to ``dtype`` runs once on the
+    concatenation: on TorchTPU eager a conversion per piece is a program per
+    piece, specialized on the piece's offset.
+    """
+    source_dtype = pieces[0][1].dtype if pieces else dtype
+    ordered = sorted(pieces, key=lambda entry: entry[0])
+    gaps: list[int] = []
+    cursor = 0
+    for offset, piece in ordered:
+        if offset < cursor:
+            raise RuntimeError("overlapping packed all-to-all spans")
+        gaps.append(offset - cursor)
+        cursor = offset + piece.numel()
+    if cursor > numel:
+        raise RuntimeError("packed all-to-all spans exceed the buffer")
+    gaps.append(numel - cursor)
+    # Gaps (equal-split padding) are slices of one zeros tensor: a zeros tensor
+    # per gap is a program per gap on TorchTPU eager.
+    zeros = (
+        torch.zeros(max(gaps), dtype=source_dtype, device=device) if any(gaps) else None
+    )
+    parts: list[Tensor] = []
+    for gap, (_offset, piece) in zip(gaps, ordered):
+        if gap:
+            assert zeros is not None
+            parts.append(zeros[:gap])
+        parts.append(piece.reshape(-1))
+    if gaps[-1]:
+        assert zeros is not None
+        parts.append(zeros[: gaps[-1]])
+    packed = torch.cat(parts) if len(parts) > 1 else parts[0]
+    return packed.to(dtype)
 
 
 def _prepare_redistributed(
     plan: _RedistributionBucketPlan[_ItemT],
     slot: _BufferSlot,
-    storage_buffer: Tensor,
+    storage_buffer: Tensor | None,
     *,
-    prepare: Callable[[_ItemT, Tensor], None],
-) -> None:
+    prepare: Callable[[Sequence[_ItemT], Sequence[Tensor] | None], Sequence[Tensor]],
+) -> list[tuple[int, Tensor]] | None:
+    """Pack every redistributed item into ``storage_buffer``, preparing one
+    item at a time into the reserved scratch; without one (fresh buffers),
+    prepare the whole bucket with one call and return the (offset, flat
+    source) pieces instead."""
     schedule = plan.storage_to_compute_schedule
     participant = plan.group.local_participant
+    if storage_buffer is None:
+        prepared_items = prepare(plan.redistributed_items, None)
+        pieces: list[tuple[int, Tensor]] = []
+        for index, (prepared, redistribution_plan) in enumerate(
+            zip(prepared_items, plan.redistribution_plans, strict=True)
+        ):
+            partition = redistribution_plan.storage_partition(participant)
+            assert tuple(prepared.shape) == tuple(partition.tensor_shape)
+            pieces.extend(
+                (span.buffer_offset, _tensor_region_view(prepared, span.region))
+                for span in schedule.input_spans_by_parameter[index]
+            )
+        return pieces
     for index, (item, redistribution_plan) in enumerate(
         zip(
             plan.redistributed_items,
@@ -732,16 +862,17 @@ def _prepare_redistributed(
             dtype=plan.dtype,
             device=plan.device,
         )
-        prepare(item, prepared)
+        prepare((item,), (prepared,))
         spans = schedule.input_spans_by_parameter[index]
+        prepared_views = tuple(
+            _tensor_region_view(prepared, span.region).reshape(-1) for span in spans
+        )
         packed_views = tuple(
             storage_buffer[span.buffer_offset : span.buffer_offset + span.numel]
             for span in spans
         )
-        prepared_views = tuple(
-            _tensor_region_view(prepared, span.region).reshape(-1) for span in spans
-        )
         _batched_copy_(packed_views, prepared_views)
+    return None
 
 
 def _compute_redistributed(
@@ -754,9 +885,11 @@ def _compute_redistributed(
     participant = plan.group.local_participant
     to_compute = plan.storage_to_compute_schedule
     to_storage = plan.compute_to_storage_schedule
+    fresh = _fresh_buffers(plan.device)
     returned_fragment_buffer = work.compute_fragment_buffer[
         plan.compute_to_storage_offset :
     ]
+    returned_pieces: list[tuple[int, Tensor]] = []
     for index, (item, redistribution_plan) in enumerate(
         zip(
             plan.redistributed_items,
@@ -768,47 +901,74 @@ def _compute_redistributed(
         if not math.prod(partition.tensor_shape):
             continue
         received_spans = to_compute.output_spans_by_parameter[index]
-        compute_tensor = slot.compute_buffer(
-            partition.tensor_shape,
-            dtype=plan.compute_dtype,
-            device=plan.device,
-        )
-        compute_views = tuple(
-            _tensor_region_view(compute_tensor, span.region) for span in received_spans
-        )
         received_views = tuple(
-            work.compute_fragment_buffer[
-                span.buffer_offset : span.buffer_offset + span.numel
-            ].view(span.region.shape)
+            _received_region(work.compute_fragment_buffer, span)
             for span in received_spans
         )
-        _batched_copy_(compute_views, received_views)
+        compute_tensor = (
+            _concatenated_regions(
+                partition.tensor_shape, received_spans, received_views
+            )
+            if fresh
+            else None
+        )
+        if compute_tensor is None:
+            compute_tensor = slot.compute_buffer(
+                partition.tensor_shape,
+                dtype=plan.compute_dtype,
+                device=plan.device,
+            )
+            compute_views = tuple(
+                _tensor_region_view(compute_tensor, span.region)
+                for span in received_spans
+            )
+            _batched_copy_(compute_views, received_views)
 
         compute(item, compute_tensor)
 
         output_spans = to_storage.input_spans_by_parameter[index]
+        compute_output_views = tuple(
+            _tensor_region_view(compute_tensor, span.region).reshape(-1)
+            for span in output_spans
+        )
+        if fresh:
+            returned_pieces.extend(
+                (span.buffer_offset, view)
+                for span, view in zip(output_spans, compute_output_views, strict=True)
+            )
+            continue
         packed_views = tuple(
             returned_fragment_buffer[
                 span.buffer_offset : span.buffer_offset + span.numel
             ]
             for span in output_spans
         )
-        compute_output_views = tuple(
-            _tensor_region_view(compute_tensor, span.region).reshape(-1)
-            for span in output_spans
-        )
         _batched_copy_(packed_views, compute_output_views)
+    if fresh:
+        work.returned_fragment_buffer = _packed_buffer(
+            returned_pieces,
+            to_storage.input_buffer_numel,
+            dtype=plan.compute_dtype,
+            device=plan.device,
+        )
 
 
 def _finalize_redistributed(
     work: _BucketWork[_ItemT],
     slot: _BufferSlot,
     *,
-    finalize: Callable[[_ItemT, Tensor], None],
+    finalize: Callable[[Sequence[_ItemT], Sequence[Tensor]], None],
 ) -> None:
+    """Hand every item its returned update. With fresh buffers the received
+    buffer is converted to the storage dtype once and the whole bucket is
+    finalized with one call; reserved buffers reuse one scratch per item."""
     plan = work.plan
     participant = plan.group.local_participant
     schedule = work.plan.compute_to_storage_schedule
+    fresh = _fresh_buffers(plan.device)
+    received = work.storage_buffer.to(plan.dtype) if fresh else work.storage_buffer
+    items: list[_ItemT] = []
+    updates: list[Tensor] = []
     for index, (item, redistribution_plan) in enumerate(
         zip(
             plan.redistributed_items,
@@ -817,21 +977,90 @@ def _finalize_redistributed(
         )
     ):
         partition = redistribution_plan.storage_partition(participant)
-        update = slot.storage_partition_buffer(
-            partition.tensor_shape,
-            dtype=plan.dtype,
-            device=plan.device,
-        )
         spans = schedule.output_spans_by_parameter[index]
-        update_views = tuple(_tensor_region_view(update, span.region) for span in spans)
-        packed_views = tuple(
-            work.storage_buffer[
-                span.buffer_offset : span.buffer_offset + span.numel
-            ].view(span.region.shape)
-            for span in spans
+        packed_views = tuple(_received_region(received, span) for span in spans)
+        update = (
+            _concatenated_regions(partition.tensor_shape, spans, packed_views)
+            if fresh
+            else None
         )
-        _batched_copy_(update_views, packed_views)
-        finalize(item, update)
+        if update is None:
+            update = slot.storage_partition_buffer(
+                partition.tensor_shape,
+                dtype=plan.dtype,
+                device=plan.device,
+            )
+            update_views = tuple(
+                _tensor_region_view(update, span.region) for span in spans
+            )
+            _batched_copy_(update_views, packed_views)
+        if not fresh:
+            finalize((item,), (update,))
+            continue
+        items.append(item)
+        updates.append(update)
+    if items:
+        finalize(items, updates)
+
+
+def _received_region(buffer: Tensor, span: Any) -> Tensor:
+    """``span``'s region of a received all-to-all buffer, in the region's shape.
+
+    TODO: Drop the row slicing once TorchTPU eager lowers a view of a slice
+    without relaying out the whole base. It lowers ``buffer[a:b].view(r, c)``
+    of a buffer the all-to-all wrote as 2-D rows by reshaping the whole
+    buffer to ``c`` columns: a [896, 7] region (K3's Shard(1) router and latent
+    storage shards at FSDP1024) cost 7 ms per 168 MiB buffer and 77 ms per
+    1792 MiB buffer, ~0.25 ms with the covering rows cloned first. Regions
+    whose minor dimension is a multiple of the 128 TPU lanes view cheaply and
+    skip the extra clone.
+    """
+    start, stop = span.buffer_offset, span.buffer_offset + span.numel
+    columns = _TPU_ALL_TO_ALL_COLUMNS
+    if (
+        buffer.device.type == "tpu"
+        and buffer.numel() % columns == 0
+        and span.region.shape[-1] % 128 != 0
+    ):
+        first_row, skip = divmod(start, columns)
+        rows = buffer.view(-1, columns)[first_row : -(-stop // columns)].clone()
+        return rows.view(-1)[skip : skip + span.numel].view(span.region.shape)
+    return buffer[start:stop].view(span.region.shape)
+
+
+def _concatenated_regions(
+    shape: tuple[int, ...],
+    spans: Sequence[Any],
+    views: tuple[Tensor, ...],
+) -> Tensor | None:
+    """The tensor of ``shape`` tiled by ``spans``' regions, by one concatenation.
+
+    Returns None unless the regions are slabs along one dimension that tile it
+    in order (then no slice writes are needed); callers copy instead.
+    """
+    regions = [span.region for span in spans]
+    if not regions:
+        return None
+    if len(regions) == 1 and tuple(regions[0].shape) == tuple(shape):
+        return views[0]
+    for dim in range(len(shape)):
+        if any(
+            region.shape[other] != shape[other] or region.offsets[other] != 0
+            for region in regions
+            for other in range(len(shape))
+            if other != dim
+        ):
+            continue
+        order = sorted(range(len(regions)), key=lambda i: regions[i].offsets[dim])
+        cursor = 0
+        for i in order:
+            if regions[i].offsets[dim] != cursor:
+                return None
+            cursor += regions[i].shape[dim]
+        if cursor != shape[dim]:
+            return None
+        return torch.cat([views[i] for i in order], dim=dim)
+    return None
 
 
 def _batched_copy_(
