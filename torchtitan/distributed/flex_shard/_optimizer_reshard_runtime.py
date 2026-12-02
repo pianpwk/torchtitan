@@ -19,7 +19,6 @@ import math
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from types import ModuleType
 from typing import Any, Generic, TypeAlias
 
 import torch
@@ -258,7 +257,6 @@ class _BucketWork(Generic[_ItemT]):
 
 @dataclass(slots=True)
 class _CommunicationContext:
-    device_handle: ModuleType
     transfer_stream: torch.Stream
     slots: tuple[_PipelineSlot, ...]
 
@@ -267,20 +265,17 @@ class _CommunicationContext:
         cls,
         device: torch.device,
     ) -> _CommunicationContext:
-        device_handle = torch.get_device_module(device)
-        with device_handle.stream(device_handle.current_stream(device)):
-            transfer_stream = device_handle.Stream(priority=0)
+        transfer_stream = torch.Stream(device=device, priority=0)
 
         def create_slot() -> _PipelineSlot:
             return _PipelineSlot(
                 buffers=_BufferSlot(),
-                compute_input_ready=device_handle.Event(),
-                compute_done=device_handle.Event(),
-                done=device_handle.Event(),
+                compute_input_ready=torch.Event(device=device),
+                compute_done=torch.Event(device=device),
+                done=torch.Event(device=device),
             )
 
         return cls(
-            device_handle=device_handle,
             transfer_stream=transfer_stream,
             slots=tuple(create_slot() for _ in range(_NUM_PIPELINE_SLOTS)),
         )
@@ -347,12 +342,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
             context = _CommunicationContext.create(self._device)
             created_context = True
 
-        device_handle = (
-            context.device_handle
-            if context is not None
-            else torch.get_device_module(self._device)
-        )
-        compute_stream = device_handle.current_stream(self._device)
+        compute_stream = torch.accelerator.current_stream(self._device)
         local_requirements: dict[_BufferKey, _BufferRequirements] = {}
         slot_requirements = tuple({} for _ in context.slots) if context else ()
         redistributed_index = 0
@@ -442,12 +432,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         finalize: Callable[[_ItemT, Tensor], None],
     ) -> None:
         context = self._context
-        handle = (
-            context.device_handle
-            if context is not None
-            else torch.get_device_module(self._device)
-        )
-        caller = handle.current_stream(self._device)
+        caller = torch.accelerator.current_stream(self._device)
         self._local_slot.allocate()
         if context is not None:
             for slot in context.slots:
@@ -480,7 +465,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
             for plan_index, plan in enumerate(plans):
                 if isinstance(plan, _LocalBucketPlan):
                     assert not prefetched
-                    with handle.stream(caller):
+                    with caller:
                         self._compute_without_redistribution(
                             plan.items,
                             self._local_slot,
@@ -577,9 +562,8 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         *,
         prepare: Callable[[_ItemT, Tensor], None],
     ) -> _BucketWork[_ItemT]:
-        handle = context.device_handle
         transfer = context.transfer_stream
-        with handle.stream(transfer):
+        with transfer:
             (
                 storage_buffer,
                 compute_fragment_buffer,
@@ -613,8 +597,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         compute: Callable[[_ItemT, Tensor], None],
         finalize: Callable[[_ItemT, Tensor], None],
     ) -> None:
-        handle = context.device_handle
-        with handle.stream(caller_stream):
+        with caller_stream:
             _BucketedRedistributionRuntime._compute_without_redistribution(
                 work.plan.unredistributed_items,
                 slot.buffers,
@@ -638,9 +621,8 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         *,
         finalize: Callable[[_ItemT, Tensor], None],
     ) -> None:
-        handle = context.device_handle
         transfer = context.transfer_stream
-        with handle.stream(transfer):
+        with transfer:
             transfer.wait_event(work.slot.compute_done)
             _execute_packed_all_to_all(
                 work.plan.compute_to_storage_schedule,
