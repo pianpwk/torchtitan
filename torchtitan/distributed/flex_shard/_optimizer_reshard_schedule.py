@@ -797,9 +797,10 @@ def _build_packed_all_to_all_schedule(
     # the c10d store on every call. Owner-based Muon gathers are uneven by
     # construction (the owner receives a whole matrix, the others receive
     # nothing), so on TPU every (source, destination) segment is padded to the
-    # largest pair in the group and all ranks run the same dense, equal-split
-    # all-to-all. Every participant derives the same pair sizes from the
-    # global routes, so no communication is needed.
+    # largest pair in the group, rounded up to whole TPU tiles, and all ranks
+    # run the same dense, equal-split all-to-all. Every participant derives
+    # the same pair sizes from the global routes, so no communication is
+    # needed.
     # TODO: Drop once TorchTPU supports asymmetric ragged all-to-all buffers.
     split_stride = None
     if device.type == "tpu":
@@ -809,7 +810,10 @@ def _build_packed_all_to_all_schedule(
                 pair_numel[source, destination] = (
                     pair_numel.get((source, destination), 0) + source_region.numel
                 )
-        split_stride = max(pair_numel.values(), default=0)
+        max_pair_numel = max(pair_numel.values(), default=0)
+        split_stride = -(-max_pair_numel // _TPU_ALL_TO_ALL_SPLIT_ALIGNMENT) * (
+            _TPU_ALL_TO_ALL_SPLIT_ALIGNMENT
+        )
 
     input_split_sizes = []
     input_spans = []
@@ -877,6 +881,15 @@ def _build_packed_all_to_all_schedule(
             output_spans, len(redistribution_plans)
         ),
     )
+
+
+# A TPU all-to-all buffer travels as [rows, _TPU_ALL_TO_ALL_COLUMNS] (see
+# _optimizer_reshard_runtime._execute_packed_all_to_all), and equal splits are
+# padded to multiples of _TPU_ALL_TO_ALL_SPLIT_ALIGNMENT elements: every
+# destination's block is then a multiple of 8 rows of 128 lanes, i.e. whole
+# (8, 128) TPU tiles.
+_TPU_ALL_TO_ALL_COLUMNS = 128
+_TPU_ALL_TO_ALL_SPLIT_ALIGNMENT = 8 * _TPU_ALL_TO_ALL_COLUMNS
 
 
 def _device_mesh_ranks(mesh: DeviceMesh) -> tuple[int, ...]:
