@@ -1,0 +1,204 @@
+"""TPU recipes for Kimi K3 (text only) on the TPU GraphTrainer."""
+
+import dataclasses
+
+from torchtitan.components.checkpointer.dcp import CheckpointManager
+from torchtitan.components.loss import CrossEntropyLoss
+from torchtitan.components.metrics import MetricsProcessor
+from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
+from torchtitan.components.optimizer.optimizer import default_adamw
+from torchtitan.components.validate import Validator
+from torchtitan.config.configs import ParallelismConfig, TrainingConfig
+from torchtitan.config.override import derive
+from torchtitan.distributed.activation_checkpoint import FullAC
+from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
+from torchtitan.experiments.tpu.graph_trainer.config import (
+    GraphSplitterConfig,
+    TpuGraphTrainerCompileConfig,
+)
+from torchtitan.experiments.tpu.graph_trainer.kimi_k3 import (
+    model_registry as graph_trainer_model_registry,
+)
+from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
+    TpuGraphTrainer,
+)
+from torchtitan.experiments.tpu.kimi_k3 import model_registry
+from torchtitan.experiments.tpu.kimi_k3.attention_residual import (
+    use_tpu_attention_residual,
+)
+from torchtitan.experiments.tpu import tpu_flags
+from torchtitan.experiments.tpu.tpu_job_config import (
+    SplashAttentionKernelConfig,
+    TPUConfig,
+    TPUTrainerConfig,
+)
+from torchtitan.models.common.moe import TokenChoiceTopKRouter
+from torchtitan.models.kimi_k3.moe import KimiLatentMoE
+
+_OVERRIDES = "torchtitan.experiments.tpu.kimi_k3"
+
+
+def graph_trainer_kimi_k3_tiny() -> TpuGraphTrainer.Config:
+  """The ``tiny`` K3 on one TPU core with the three TPU layer overrides.
+
+  One packed 4096-token row per step (``c4_test``, documents kept apart in
+  KDA and MLA), AdamW with FP32 master weights and BF16 compute, full
+  rematerialization, the whole step (forward, loss, backward) as one compiled
+  executable. With ``--parallelism.expert_parallel_degree`` > 1 the routed
+  experts use Ring-of-Experts at capacity factor 1.0.
+  """
+  seq_len = 4096
+  base = TPUTrainerConfig(
+      loss=CrossEntropyLoss.Config(),
+      hf_assets_path="./tests/assets/tokenizer",
+      metrics=MetricsProcessor.Config(log_freq=1),
+      model_spec=model_registry("tiny", seq_len=seq_len),
+      dataloader=c4_test_dataloader(),
+      optimizer=default_adamw(lr=8e-4, implementation="foreach"),
+      lr_scheduler=LRSchedulersContainer.Config(
+          warmup_steps=5,
+          decay_ratio=0.8,
+          decay_type="linear",
+          min_lr_factor=0.1,
+      ),
+      training=TrainingConfig(
+          num_tokens_per_microbatch_per_dp_rank=seq_len,
+          max_context_length=seq_len,
+          steps=40,
+          mixed_precision_param="bfloat16",
+          mixed_precision_reduce="float32",
+      ),
+      parallelism=ParallelismConfig(use_simple_fsdp=True),
+      checkpoint=CheckpointManager.Config(interval=1000),
+      activation_checkpoint=FullAC.Config(preserve_rng_state=False),
+      validator=Validator.Config(enable=False),
+      tpu_config=TPUConfig(enable_amp=False),
+      # Tokamax Splash tiling for MLA (tokamax_mla), K3's only Splash
+      # attention. Tuned on TPU7x at 4 x 4096 tokens, 48 heads: 1024-token
+      # blocks and a vmapped backward take fwd+bwd from 30.1 to 19.4 ms
+      # without documents and from 19.3 to 17.4 ms with 5 per row (vs 512
+      # blocks and a scanned backward). At F3's per-core shape (one row of
+      # 16,384 tokens, 96 heads) no block_q / block_kv in {512, 1024, 2048}
+      # or block_kv_compute in {256, 512, 1024} is >5% faster.
+      splash_attention_kernel=SplashAttentionKernelConfig(
+          use_tokamax_splash_attention_kernel=True,
+          sa_block_q=1024,
+          sa_block_kv=1024,
+          sa_block_kv_compute=512,
+          sa_block_q_dkv=1024,
+          sa_block_kv_dkv=1024,
+          sa_block_kv_dkv_compute=1024,
+          # None keeps TokamaxConfig's default: the fused backward has no
+          # separate dq kernel.
+          sa_block_q_dq=None,
+          sa_block_kv_dq=None,
+          use_vmap_bwd=True,
+          # A Python loop over rows in the forward: with more than one row
+          # per rank, the vmapped segmented forward fails to compile inside
+          # the GraphTrainer step (XLA: "reshape should have supported layout
+          # before reaching the emitter" on the segment ids).
+          use_batch_loop_fwd=True,
+      ),
+  )
+  base.override.imports = [
+      # Tokamax lays every document out from a 64-token chunk boundary, so a
+      # 4096-token row costs 4096 + 63 * max_num_segments kernel tokens: 8
+      # gives 4600 (32 gave 6112, ~8% slower K3-width KDA layers). The first
+      # 40 c4_test rows hold at most 7 documents; documents past the 8th in a
+      # row share the 8th's sequence (rare in c4: one 9-document row in the
+      # first 96 rows of a K3-width benchmark run).
+      (f"{_OVERRIDES}.tokamax_kda.tokamax_kda_attention",
+       {"max_num_segments": 8}),
+      f"{_OVERRIDES}.tokamax_mla.tokamax_mla_attention",
+      (f"{_OVERRIDES}.latent_moe.tpu_latent_moe", {"ep_capacity_factor": 1.0}),
+  ]
+  cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
+      base, graph_trainer_model_registry
+  )
+  cfg.compile = TpuGraphTrainerCompileConfig(
+      enable=True,
+      components=["model"],
+      mode="aot_fx_trace",
+      memory_policy="full",
+  )
+  return cfg
+
+
+# Runtime flags for full93 at 8x8x8: SparseCore collective aggregation and the
+# hierarchical (both-SparseCore) reduce-scatter for the FSDP / expert-FSDP
+# collectives, async all-gathers kept as all-gathers, activation host copies
+# kept off the SparseCores, region-analysis copy insertion, convolution
+# unfusing and the throughput P-state.
+_K3_FULL93_LIBTPU_FLAGS = tpu_flags.merge_flags(
+    tpu_flags.TPU7X_THROUGHPUT_P_STATE,
+    tpu_flags.HIERARCHICAL_REDUCE_SCATTER,
+    tpu_flags.CONVOLUTION_UNFUSING,
+    {
+        "xla_tpu_enable_sparse_core_collective_aggregator": True,
+        "xla_tpu_scoped_vmem_limit_kib": 131072,
+        "xla_tpu_enable_offloading_copy_to_sparsecore": False,
+        "xla_tpu_copy_insertion_use_region_analysis": True,
+        "xla_tpu_copy_insertion_use_region_analysis_limit": 1000,
+        "xla_tpu_prefer_async_allgather_to_allreduce": True,
+    },
+)
+
+
+def graph_trainer_kimi_k3_full93_e896() -> TpuGraphTrainer.Config:
+  """``Kimi-K3`` (full-depth K3, 56 experts per core on EP16) with host
+  offload of the saved layer boundaries, the fused TPU attention residual,
+  bf16 AdamW moments and a per-layer graph split.
+
+  Four packed 4096-token rows (16,384 tokens) per data-parallel rank and
+  microbatch: 16.78M tokens per step at 1024 ranks. Forced balanced routing and Ring-of-Experts at
+  capacity factor 1.0 (a throughput recipe); the tiny recipe's layer
+  overrides (Tokamax KDA, Splash MLA, LatentMoE on gmm_v2).
+  """
+  cfg = graph_trainer_kimi_k3_tiny()
+  seq_len = 4096
+  cfg.model_spec = dataclasses.replace(
+      graph_trainer_model_registry("Kimi-K3"), max_context_length=seq_len
+  )
+  cfg.training.num_tokens_per_microbatch_per_dp_rank = 4 * seq_len
+  cfg.training.steps = 8
+  # Balanced round-robin routing. The trainer sets every router's
+  # ``_debug_force_load_balance`` from this field when it finalizes the model
+  # config, so a flag set in the flavor alone is overwritten with False.
+  cfg.debug.moe_force_load_balance = True
+  # The fused attention residual is needed to fit full93 in HBM.
+  cfg.model_spec.model = use_tpu_attention_residual(cfg.model_spec.model)
+  # Throughput recipes force round-robin routing and measure throughput, not
+  # learned routing: the plain router in place of the flavor's quantile one.
+  for layer in cfg.model_spec.model.layers:
+    if layer.moe is not None:
+      layer.moe = derive(
+          layer.moe,
+          KimiLatentMoE.Config,
+          load_balance_coeff=None,
+          router=derive(layer.moe.router, TokenChoiceTopKRouter.Config),
+      )
+  cfg.compile.memory_policy = "full_and_offload"
+  # bf16 Adam moments: 8 B / parameter of optimizer state (fp32 master + two
+  # bf16 moments), the same budget as Muon's fp32 master + momentum. With
+  # fp32 moments the step stalls on HBM allocation (44.35 -> 38.49 s).
+  cfg.optimizer.implementation = "fused_opt_states_bf16"
+  # Topology-aware device mesh: each mesh dimension's process groups follow the
+  # physical torus order, so the EP and expert-FSDP collectives get the
+  # multi-axis SparseCore algorithms instead of a 1-D ring. With the flags
+  # above, full93 DistMuon at 8x8x8 goes from 121.5 to 45.1 s per step.
+  cfg.parallelism.enable_tpu_topo_mesh = True
+  cfg.libtpu_init_flags = tpu_flags.merge_flags(
+      cfg.libtpu_init_flags, _K3_FULL93_LIBTPU_FLAGS
+  )
+  # One layer per executable; the backward fsdp_pipeline moves parameter
+  # all-gathers and gradient reductions to the neighbouring executables
+  # (pipeline_kinds None: both).
+  cfg.compile.graph_split = GraphSplitterConfig(
+      enabled=True,
+      forward_layers_per_executable=1,
+      forward_isolate_prefix=True,
+      backward_partition_mode="fsdp_pipeline",
+      backward_layers_per_executable=1,
+      cpu_offload_prefetch_executables=1,
+  )
+  return cfg
