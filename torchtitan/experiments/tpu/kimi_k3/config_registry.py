@@ -185,12 +185,17 @@ def graph_trainer_kimi_k3_half47_e896() -> TpuGraphTrainer.Config:
 
 def graph_trainer_kimi_k3_full93_e896() -> TpuGraphTrainer.Config:
   """``Kimi-K3`` (full-depth K3, 56 experts per core on EP16) with host
-  offload of the saved layer boundaries, the fused TPU attention residual,
-  bf16 AdamW moments and a per-layer graph split."""
+  offload of the saved layer boundaries, EP token chunking, the fused TPU
+  attention residual, bf16 AdamW moments and a per-layer graph split."""
   cfg = _graph_trainer_kimi_k3_slice("Kimi-K3")
   # The fused attention residual is needed to fit full93 in HBM.
   cfg.model_spec.model = use_tpu_attention_residual(
       cfg.model_spec.model, config_cls=GraphTrainerTpuKimiK3Model.Config
+  )
+  # Two token chunks pipeline each layer's EP dispatch / experts / combine.
+  cfg.override.imports[-1] = (
+      f"{_OVERRIDES}.latent_moe.tpu_latent_moe",
+      {"ep_capacity_factor": 1.0, "num_token_chunks": 2},
   )
   # Throughput recipes force round-robin routing and measure throughput, not
   # learned routing: the plain router in place of the flavor's quantile one.
