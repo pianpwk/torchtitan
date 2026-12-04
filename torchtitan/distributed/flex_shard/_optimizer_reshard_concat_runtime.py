@@ -645,7 +645,11 @@ def _region_function(kernels: _RegionKernels[_ItemT], key: Any) -> Callable[...,
             # Fresh tensors: later programs update them in place, and views
             # of one buffer as arguments would make AOTAutograd merge them.
             return [
-                _unpack(received, spans, shape, compute_dtype).to(out_dtype).clone()
+                _unpack(
+                    received, spans, shape, compute_dtype, tile_with_cat=True
+                )
+                .to(out_dtype)
+                .clone()
                 for spans, shape in layout
             ]
 
@@ -741,11 +745,16 @@ def _unpack(
     spans: Sequence[_PackedSpan],
     shape: tuple[int, ...],
     dtype: torch.dtype,
+    *,
+    tile_with_cat: bool = False,
 ) -> Tensor:
     """Build one tensor of ``shape`` from the spans of a flat buffer.
 
     Spans that stack along dim 0 with full trailing extents become one
-    ``cat``; anything else is copied into a fresh tensor.
+    ``cat``; anything else is copied into a fresh tensor. With
+    ``tile_with_cat`` (compiled regions), spans that tile ``shape`` as a grid
+    become nested ``cat``s instead: functionalized region copies rewrite the
+    whole result once per span.
     """
     spans = sorted(spans, key=lambda span: span.region.offsets)
     views = [
@@ -756,12 +765,58 @@ def _unpack(
     ]
     if _stacks_along_dim0([span.region for span in spans], shape):
         return views[0] if len(views) == 1 else torch.cat(views)
+    if tile_with_cat:
+        tiled = _cat_tiles(
+            [(span.region, view) for span, view in zip(spans, views, strict=True)],
+            shape,
+            0,
+        )
+        if tiled is not None:
+            return tiled
     result = torch.empty(shape, dtype=dtype, device=buffer.device)
     _batched_copy_(
         tuple(_tensor_region_view(result, span.region) for span in spans),
         tuple(views),
     )
     return result
+
+
+def _cat_tiles(
+    entries: Sequence[tuple[_TensorRegion, Tensor]],
+    shape: tuple[int, ...],
+    dim: int,
+) -> Tensor | None:
+    """The tensor of ``shape`` (from ``dim`` on) whose blocks are ``entries``
+    (region, view), as nested ``cat``s; None unless the regions tile it as a
+    grid. Every entry has the same offsets and extents in dims before ``dim``."""
+    if len(entries) == 1:
+        region, view = entries[0]
+        if all(
+            offset == 0 and size == full
+            for offset, size, full in zip(
+                region.offsets[dim:], region.shape[dim:], shape[dim:], strict=True
+            )
+        ):
+            return view
+    if dim == len(shape):
+        return None
+    groups: dict[tuple[int, int], list[tuple[_TensorRegion, Tensor]]] = {}
+    for entry in entries:
+        region = entry[0]
+        groups.setdefault((region.offsets[dim], region.shape[dim]), []).append(entry)
+    blocks = []
+    cursor = 0
+    for offset, size in sorted(groups):
+        if offset != cursor:
+            return None
+        block = _cat_tiles(groups[(offset, size)], shape, dim + 1)
+        if block is None:
+            return None
+        blocks.append(block)
+        cursor = offset + size
+    if cursor != shape[dim]:
+        return None
+    return blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=dim)
 
 
 def _stacks_along_dim0(regions: Sequence[_TensorRegion], shape: tuple[int, ...]) -> bool:
