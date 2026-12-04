@@ -1,16 +1,34 @@
 """TPU recipes for Kimi K3 (text only) on the TPU GraphTrainer."""
 
+import dataclasses
+
+import torch
+from torch.distributed.tensor import Replicate, Shard
 from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
-from torchtitan.components.optimizer.optimizer import default_adamw
+from torchtitan.components.optimizer.optimizer import (
+    default_adamw,
+    OptimizersContainer,
+    ParamGroupConfig,
+)
 from torchtitan.components.validate import Validator
 from torchtitan.config.configs import ParallelismConfig, TrainingConfig
+from torchtitan.config.override import derive
 from torchtitan.distributed.activation_checkpoint import FullAC
+from torchtitan.distributed.flex_shard import (
+    BlockShard,
+    BucketConfig,
+    ComputeLayout,
+    Owned,
+)
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
 from torchtitan.experiments.tpu.graph_trainer.config import (
     TpuGraphTrainerCompileConfig,
+)
+from torchtitan.experiments.tpu.graph_trainer.kimi_k3 import (
+    GraphTrainerTpuKimiK3Model,
 )
 from torchtitan.experiments.tpu.graph_trainer.kimi_k3 import (
     model_registry as graph_trainer_model_registry,
@@ -19,11 +37,16 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
 )
 from torchtitan.experiments.tpu.kimi_k3 import model_registry
+from torchtitan.experiments.tpu.kimi_k3.attention_residual import (
+    use_tpu_attention_residual,
+)
 from torchtitan.experiments.tpu.tpu_job_config import (
     SplashAttentionKernelConfig,
     TPUConfig,
     TPUTrainerConfig,
 )
+from torchtitan.models.common.moe import TokenChoiceTopKRouter
+from torchtitan.models.kimi_k3.moe import KimiLatentMoE
 
 _OVERRIDES = "torchtitan.experiments.tpu.kimi_k3"
 
@@ -110,5 +133,317 @@ def graph_trainer_kimi_k3_tiny() -> TpuGraphTrainer.Config:
       components=["model"],
       mode="aot_fx_trace",
       memory_policy="full",
+  )
+  return cfg
+
+
+_FUSED_KDA = f"{_OVERRIDES}.fused_kda.fused_kda_attention"
+
+
+def _graph_trainer_kimi_k3_benchmark(
+    flavor: str, *, kda_override: str | tuple
+) -> TpuGraphTrainer.Config:
+  """A K3-width flavor for throughput benchmarks.
+
+  Eight packed 4096-token rows (32,768 tokens) per data-parallel rank and
+  microbatch; pass ``--training.num_tokens_per_microbatch_per_dp_rank
+  16384`` for half of that. Balanced forced routing and Ring-of-Experts at
+  capacity factor 1.0; full rematerialization, the whole step as one
+  compiled executable. The K3 kernel options are on: ``kda_override`` and
+  the TPU attention residual.
+  """
+  cfg = graph_trainer_kimi_k3_tiny()
+  seq_len = 4096
+  tokens = 8 * seq_len
+  cfg.model_spec = dataclasses.replace(
+      graph_trainer_model_registry(flavor), max_context_length=seq_len
+  )
+  cfg.model_spec.model = use_tpu_attention_residual(
+      cfg.model_spec.model, config_cls=GraphTrainerTpuKimiK3Model.Config
+  )
+  cfg.override.imports = [
+      kda_override,
+      f"{_OVERRIDES}.tokamax_mla.tokamax_mla_attention",
+      (f"{_OVERRIDES}.latent_moe.tpu_latent_moe", {"ep_capacity_factor": 1.0}),
+  ]
+  cfg.training.num_tokens_per_microbatch_per_dp_rank = tokens
+  cfg.training.steps = 8
+  # Balanced round-robin routing. The trainer sets every router's
+  # ``_debug_force_load_balance`` from this field when it finalizes the model
+  # config, so a flag set in the flavor alone is overwritten with False.
+  cfg.debug.moe_force_load_balance = True
+  return cfg
+
+
+# Mesh axes a dense K3 parameter can be stored on: SimpleFSDP's ``fsdp`` (FSDP2
+# names it ``dp_shard``) and ``tp``. Layout axes absent from a parameter's mesh
+# are ignored, so one layout covers FSDP and FSDP x TP.
+_DENSE_AXES = ("fsdp", "dp_shard", "tp")
+
+# Muon matrices by raw parameter name; every other parameter goes to AdamW:
+# embedding, LM head, norms, KDA's A_log / dt_bias / short convolutions, the
+# per-head scalar matrices of KDA's ``beta`` and the single-row attention
+# residual projections (Newton-Schulz would only rescale those).
+_K3_MUON_PATTERN = (
+    r"(?:^|\.)(?:"
+    r"delta_attention\.(?:q_proj|k_proj|v_proj|forget_a|forget_b|output_gate"
+    r"|output_proj)\.weight"
+    r"|attention\.(?:wq_a|wq_b|wkv_a|wkv_b|gate|wo)\.weight"
+    r"|feed_forward\.w[123]\.weight"
+    r"|moe\.(?:router\.gate|shared_experts\.w[123]|routed_down|routed_up)"
+    r"\.weight"
+    r"|moe\.routed_experts\.inner_experts\.w[123]_E[DF][DF]"
+    r")$"
+)
+
+
+def _k3_muon_layouts(model_config) -> list[dict[str, ComputeLayout]]:
+  """DistMuon compute layout of every K3 Muon matrix, per layer.
+
+  Upstream K3's split in this fork's parameter names, extended to FSDP x TP
+  (each dense layout lists the TP axis next to the FSDP axis, so one
+  transport group spans ``fsdp x tp``):
+
+  * Per head (``BlockShard`` rows): KDA q / k / v, ``forget_b``,
+    ``output_gate``; MLA ``wq_b`` ([q_nope; q_rope] per head), ``wkv_b``
+    ([k_nope; v] per head) and ``gate``.
+  * Whole matrix (``Owned``): KDA ``output_proj``, MLA ``wq_a`` / ``wkv_a``
+    / ``wo``, the dense FFN and shared experts, the router gate and the
+    latent ``routed_down`` / ``routed_up``.
+  * KDA ``forget_a``: stored replicated by Kimi-K3's placements
+    (``kimi_k3._K3_LARGE_FSDP_PLACEMENTS``), so every rank updates its own
+    copy (``Replicate`` compute) with no exchange.
+  * Routed experts ``[E, ., .]``: one matrix per expert, ``Shard(0)`` over
+    the expert dim on the FSDP / expert-FSDP / EP axes (EP first, as
+    stored); TP as stored.
+  """
+
+  def dense(sharding) -> ComputeLayout:
+    return ComputeLayout(
+        shardings_by_mesh_axis={axis: sharding for axis in _DENSE_AXES},
+        compute_dtype=torch.bfloat16,
+    )
+
+  owned = dense(Owned())
+
+  def blocks_of(*num_rows: int) -> ComputeLayout:
+    return dense(BlockShard(dim=0, block_sizes=num_rows))
+
+  per_expert = ComputeLayout(
+      shardings_by_mesh_axis={
+          axis: Shard(0) for axis in ("fsdp", "dp_shard", "efsdp", "ep")
+      },
+      shard_order_by_tensor_dim={0: ("ep", "efsdp")},
+      compute_dtype=torch.bfloat16,
+  )
+  layer_fqns: list[dict[str, ComputeLayout]] = []
+  for layer_id, layer in enumerate(model_config.layers):
+    prefix = f"layers.{layer_id}"
+    shardings: dict[str, ComputeLayout] = {}
+    if layer.delta_attention is not None:
+      per_head = blocks_of(layer.delta_attention.head_dim)
+      for name, layout in (
+          ("q_proj", per_head), ("k_proj", per_head), ("v_proj", per_head),
+          ("forget_a", dense(Replicate())), ("forget_b", per_head),
+          ("output_gate", per_head), ("output_proj", owned),
+      ):
+        shardings[f"{prefix}.delta_attention.{name}.weight"] = layout
+    if layer.attention is not None:
+      mla = layer.attention
+      for name, layout in (
+          ("wq_a", owned),
+          ("wq_b", blocks_of(mla.qk_nope_head_dim, mla.qk_rope_head_dim)),
+          # Owned, not per block: it is stored Shard(1) (dim-1 FSDP) at K3
+          # widths, and Owned needs no Shard(1) -> BlockShard transition.
+          ("wkv_a", owned),
+          ("wkv_b", blocks_of(mla.qk_nope_head_dim, mla.v_head_dim)),
+          ("gate", blocks_of(mla.v_head_dim)),
+          ("wo", owned),
+      ):
+        shardings[f"{prefix}.attention.{name}.weight"] = layout
+    if layer.feed_forward is not None:
+      for name in ("w1", "w2", "w3"):
+        shardings[f"{prefix}.feed_forward.{name}.weight"] = owned
+    if layer.moe is not None:
+      for name in ("router.gate", "routed_down", "routed_up") + tuple(
+          f"shared_experts.{w}" for w in ("w1", "w2", "w3")
+      ):
+        shardings[f"{prefix}.moe.{name}.weight"] = owned
+      # TpuGroupedExperts' kernel-native (transposed) names.
+      for name in ("w1_EDF", "w2_EFD", "w3_EDF"):
+        shardings[f"{prefix}.moe.routed_experts.inner_experts.{name}"] = (
+            per_expert
+        )
+    layer_fqns.append(shardings)
+  return layer_fqns
+
+
+# Muon matrix families that share one dense bucket across all layers (same
+# matrix shape or same per-head block shape). Parameters not listed get a
+# bucket of their own name (e.g. ``feed_forward.w1`` of layer 0).
+_K3_SHAPE_FAMILIES = {
+    "delta_attention.output_proj": "o_proj",
+    "attention.wo": "o_proj",
+    "moe.shared_experts.w1": "shared_w13",
+    "moe.shared_experts.w3": "shared_w13",
+    "moe.shared_experts.w2": "shared_w2",
+    "moe.routed_down": "latent",
+    "moe.routed_up": "latent",
+    "moe.router.gate": "router",
+    "delta_attention.forget_a": "lora_down",
+    "attention.wq_a": "lora_down",
+    "attention.wkv_a": "lora_down",
+    # Per-head [head_dim, dim] blocks.
+    "delta_attention.q_proj": "head_q",
+    "delta_attention.k_proj": "head_k",
+    "delta_attention.v_proj": "head_v",
+    "delta_attention.output_gate": "head_gate",
+    "attention.gate": "head_gate",
+    # Small per-head blocks.
+    "delta_attention.forget_b": "head_small",
+    "attention.wq_b": "head_small",
+    "attention.wkv_b": "head_small",
+    "feed_forward.w1": "dense_ffn",
+    "feed_forward.w2": "dense_ffn",
+    "feed_forward.w3": "dense_ffn",
+}
+
+
+def _k3_shape_buckets(
+    layer_fqns: list[dict[str, ComputeLayout]],
+) -> list[BucketConfig]:
+  """One dense bucket per matrix family (``_K3_SHAPE_FAMILIES``) across all
+  layers, routed experts excluded.
+
+  A dozen family buckets instead of ~47 layer-pair buckets at 93 layers:
+  fewer, larger all-to-alls, and each bucket's owners balance many
+  same-shape matrices instead of one large and many small ones.
+  """
+  families: dict[str, list[str]] = {}
+  for shardings in layer_fqns:
+    for fqn in shardings:
+      if ".routed_experts." in fqn:
+        continue
+      suffix = fqn.split(".", 2)[2].removesuffix(".weight")
+      families.setdefault(_K3_SHAPE_FAMILIES.get(suffix, suffix), []).append(fqn)
+  return [
+      BucketConfig(name=family, patterns=tuple(fqns))
+      for family, fqns in families.items()
+  ]
+
+
+def _k3_routed_expert_buckets(
+    layer_fqns: list[dict[str, ComputeLayout]],
+) -> list[BucketConfig]:
+  """Upstream's routed-expert grouping: layer 0 alone, then layer pairs.
+
+  Contiguous owners: participant ``i`` computes the ``i``-th expert range of
+  every expert weight in the bucket, so a rank's experts come from few
+  parameters.
+  """
+  num_layers = len(layer_fqns)
+  buckets = []
+  for first in (0, *range(1, num_layers, 2)):
+    layer_ids = range(first, 1 if first == 0 else min(first + 2, num_layers))
+    routed = tuple(
+        fqn for i in layer_ids for fqn in layer_fqns[i]
+        if ".routed_experts." in fqn
+    )
+    if routed:
+      buckets.append(BucketConfig(
+          name="layers." + "-".join(map(str, layer_ids)) + ".routed-experts",
+          patterns=routed,
+          owner_assignment="contiguous",
+      ))
+  return buckets
+
+
+def _k3_adamw_rest(lr: float) -> ParamGroupConfig:
+  """AdamW on the parameters DistMuon does not take (norms, biases, embeddings).
+
+  DistMuon needs ``implementation="for-loop"``, which would also give this
+  group the per-parameter AdamW: ~8 eager programs for each of ~1,200
+  parameters at full93, host-dispatch bound on TPU. The group asks for the
+  foreach implementation itself.
+  """
+  return ParamGroupConfig(
+      pattern=r".*",
+      optimizer_name="AdamW",
+      optimizer_kwargs={
+          "lr": lr,
+          "betas": (0.9, 0.95),
+          "eps": 1e-8,
+          "weight_decay": 0.1,
+          "foreach": True,
+      },
+  )
+
+
+def _k3_dist_muon_optimizer(
+    model_config, *, compile_regions: bool, lr: float = 8e-4
+) -> OptimizersContainer.Config:
+  """DistMuon on every K3 matrix (``_k3_muon_layouts``), AdamW on the rest.
+  lr 8e-4, weight decay 0.1, AdamW-RMS matched Muon LR.
+
+  Dense matrices in shape-family buckets (``_k3_shape_buckets``), then the
+  routed experts per layer pair (``_k3_routed_expert_buckets``). DistMuon's
+  concat runtime: fresh concatenated buffers and ragged ``[rows, 128]``
+  all-to-alls; ``compile_regions`` runs each bucket's work between its
+  exchanges as ``torch.compile(backend="tpu")`` programs instead of eager
+  ops.
+  """
+  layer_fqns = _k3_muon_layouts(model_config)
+  buckets = _k3_shape_buckets(layer_fqns) + _k3_routed_expert_buckets(
+      layer_fqns
+  )
+  return OptimizersContainer.Config(
+      implementation="for-loop",
+      param_groups=[
+          ParamGroupConfig(
+              pattern=_K3_MUON_PATTERN,
+              optimizer_name="DistMuon",
+              optimizer_kwargs={
+                  "lr": lr,
+                  "weight_decay": 0.1,
+                  "adjust_lr_fn": "match_rms_adamw",
+              },
+          ),
+          _k3_adamw_rest(lr),
+      ],
+      optimizer_factory_kwargs_by_name={
+          "DistMuon": {
+              "compute_sharding_by_fqn": {
+                  fqn: layout for d in layer_fqns for fqn, layout in d.items()
+              },
+              "bucket_configs": tuple(buckets),
+              "runtime": "concat",
+              "compile_regions": compile_regions,
+          }
+      },
+  )
+
+
+def graph_trainer_kimi_k3_dist_muon() -> TpuGraphTrainer.Config:
+  """``Kimi-K3`` (full depth, 8x8x8: FSDP 1024, 56 experts per core on EP16)
+  with DistMuon on every matrix (``_k3_dist_muon_optimizer``, compiled
+  regions) and AdamW on the rest.
+
+  The fused Pallas KDA kernels and host offload of the saved layer
+  boundaries (full recompute + ``full_and_offload``). Throughput recipe:
+  round-robin routing with the plain router in place of the flavor's
+  quantile one, not learned routing.
+  """
+  cfg = _graph_trainer_kimi_k3_benchmark("Kimi-K3", kda_override=_FUSED_KDA)
+  for layer in cfg.model_spec.model.layers:
+    if layer.moe is not None:
+      layer.moe = derive(
+          layer.moe,
+          KimiLatentMoE.Config,
+          load_balance_coeff=None,
+          router=derive(layer.moe.router, TokenChoiceTopKRouter.Config),
+      )
+  cfg.compile.memory_policy = "full_and_offload"
+  cfg.optimizer = _k3_dist_muon_optimizer(
+      cfg.model_spec.model, compile_regions=True
   )
   return cfg
