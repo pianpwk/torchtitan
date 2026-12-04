@@ -12,6 +12,7 @@ from torchtitan.config.configs import ParallelismConfig, TrainingConfig
 from torchtitan.config.override import derive
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
+from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
 from torchtitan.experiments.tpu.graph_trainer.config import (
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
@@ -36,6 +37,9 @@ from torchtitan.models.common.moe import TokenChoiceTopKRouter
 from torchtitan.models.kimi_k3.moe import KimiLatentMoE
 
 _OVERRIDES = "torchtitan.experiments.tpu.kimi_k3"
+_FUSED_LOSS_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.fused_loss.fused_loss_lm_head"
+)
 
 
 def graph_trainer_kimi_k3_tiny() -> TpuGraphTrainer.Config:
@@ -224,3 +228,29 @@ def graph_trainer_kimi_k3_full93_e896() -> TpuGraphTrainer.Config:
       cpu_offload_prefetch_executables=1,
   )
   return cfg
+
+
+def _with_pallas_cross_entropy(
+    cfg: TpuGraphTrainer.Config,
+) -> TpuGraphTrainer.Config:
+  """Fused Pallas linear + cross entropy: never materializes the logits or
+  the fp32 log-softmax (``f32[16384, 163840]``, 10 GiB per core at 16,384
+  tokens). The loss and its pre-construction LM-head override go together.
+
+  Measured on the deep8_e896 proxy (4x4x4, 16,384 tokens per core): allocator
+  and live-buffer peak -7.81 GiB, step time +0.22 s (+6.5% there; the loss
+  cost does not grow with depth, ~+0.6% of a full93 step).
+  """
+  cfg.loss = PallasCrossEntropyLoss.Config()
+  cfg.override.imports.append(_FUSED_LOSS_OVERRIDE)
+  return cfg
+
+
+def graph_trainer_kimi_k3_deep8_e896_pallas_ce() -> TpuGraphTrainer.Config:
+  """``graph_trainer_kimi_k3_deep8_e896`` with the fused Pallas loss."""
+  return _with_pallas_cross_entropy(graph_trainer_kimi_k3_deep8_e896())
+
+
+def graph_trainer_kimi_k3_full93_e896_pallas_ce() -> TpuGraphTrainer.Config:
+  """``graph_trainer_kimi_k3_full93_e896`` with the fused Pallas loss."""
+  return _with_pallas_cross_entropy(graph_trainer_kimi_k3_full93_e896())
