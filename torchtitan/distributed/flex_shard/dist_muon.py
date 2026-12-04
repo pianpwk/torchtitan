@@ -1055,7 +1055,21 @@ class _MatrixBatchView:
         num_matrices, rows, columns = self.shape
         matrix_stride = self.strides[0]
         assert tuple(self.strides[1:]) == (columns, 1)
-        span = (num_matrices - 1) * matrix_stride + rows * columns
+        matrix_numel = rows * columns
+        first_row, column_offset = divmod(self.offset, matrix_stride)
+        end = (first_row + num_matrices) * matrix_stride
+        if column_offset + matrix_numel <= matrix_stride and end <= flat.numel():
+            # Reshape-and-slice keeps writes through the view as slice
+            # updates; ``unfold`` writes functionalize to ``unfold_backward``,
+            # which decomposes into an index scatter-add over every element.
+            return (
+                flat[first_row * matrix_stride : end]
+                .view(num_matrices, matrix_stride)[
+                    :, column_offset : column_offset + matrix_numel
+                ]
+                .view(self.shape)
+            )
+        span = (num_matrices - 1) * matrix_stride + matrix_numel
         return (
             flat[self.offset : self.offset + span]
             .unfold(0, rows * columns, matrix_stride)
