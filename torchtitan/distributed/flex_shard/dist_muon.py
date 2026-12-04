@@ -22,6 +22,7 @@ from torch.distributed.tensor._utils import _compute_local_shape_and_global_offs
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.optim import Optimizer
 
+from ._optimizer_reshard_concat_runtime import _ConcatRedistributionRuntime
 from ._optimizer_reshard_runtime import _BucketedRedistributionRuntime
 
 from ._optimizer_reshard_schedule import (
@@ -170,9 +171,14 @@ def _initialize_dist_muon(
     )
     optimizer._initialize_plan(compute_layouts)
     optimizer._validate_plan_across_ranks()
-    optimizer._redistribution_runtime = _BucketedRedistributionRuntime[
-        _ParameterComputeLayout
-    ](tensor_device)
+    if optimizer._runtime == "concat":
+        optimizer._redistribution_runtime = _ConcatRedistributionRuntime[
+            _ParameterComputeLayout
+        ](tensor_device)
+    else:
+        optimizer._redistribution_runtime = _BucketedRedistributionRuntime[
+            _ParameterComputeLayout
+        ](tensor_device)
     optimizer._redistribution_runtime.reserve_buffers(
         optimizer._bucket_plans,
         local_tensor_spec=optimizer._local_tensor_spec,
@@ -218,12 +224,23 @@ class DistMuon(Optimizer):
     back.
     Momentum, parameters, gradients and redistribution buffers stay where they
     are, so this only changes anything when the parameters live on the host.
+
+    ``runtime="concat"`` executes the bucket plans with
+    ``_ConcatRedistributionRuntime``: fresh buffers built by concatenation, a
+    ragged all-to-all with static offsets on ``[rows, 128]`` buffers (each
+    (source, destination) pair sends only its payload, rounded up to whole
+    ``(8, 128)`` tiles), and buckets run one at a time on the caller stream,
+    with no reserved storage.
     """
 
     _specs: tuple[_BucketSpec, ...]
     _matrix_views_by_fqn: dict[str, tuple[_MatrixBatchView, ...]]
     _direction_row_scale_by_fqn: dict[str, Tensor]
-    _redistribution_runtime: _BucketedRedistributionRuntime[_ParameterComputeLayout]
+    _redistribution_runtime: (
+        _BucketedRedistributionRuntime[_ParameterComputeLayout]
+        | _ConcatRedistributionRuntime[_ParameterComputeLayout]
+    )
+    _runtime: Literal["default", "concat"]
     _param_groups_frozen: bool
 
     def __init__(
@@ -242,7 +259,11 @@ class DistMuon(Optimizer):
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
         ns_device: Literal["accelerator"] | None = None,
+        runtime: Literal["default", "concat"] = "default",
     ) -> None:
+        if runtime not in ("default", "concat"):
+            raise ValueError(f"runtime must be 'default' or 'concat', got {runtime!r}")
+        self._runtime = runtime
         self._ns_device = self._resolve_ns_device(ns_device)
         defaults = {
             "lr": lr,
@@ -415,6 +436,11 @@ class DistMuon(Optimizer):
                 ns_steps_by_group=ns_steps_by_group,
             ),
             get_compute_dtype=lambda item: item.compute_dtype,
+            ragged_alignment=(
+                _ConcatRedistributionRuntime.ragged_alignment
+                if self._runtime == "concat"
+                else None
+            ),
         )
 
         def build_views(
@@ -1096,7 +1122,12 @@ def _resolve_muon_redistribution_plans(
             )
             for layout in context.items
         )
-        compute_regions, cumulative_loads = _assign_balanced_compute_regions(
+        assign_compute_regions = (
+            _assign_contiguous_compute_regions
+            if context.owner_assignment == "contiguous"
+            else _assign_balanced_compute_regions
+        )
+        compute_regions, cumulative_loads = assign_compute_regions(
             context.items,
             domains,
             group=context.group,
@@ -1257,15 +1288,25 @@ def _assign_balanced_compute_regions(
         (load, 0, cumulative_loads[position] + load)
         for position, load in enumerate(bucket_loads)
     ]
+    bucket_load = [load for load, _num_bytes, _cumulative in loads]
     assignments: list[list[_ComputeRegionMapping]] = [[] for _layout in compute_layouts]
     for job in sorted(
         jobs, key=lambda entry: (-entry.cost, -entry.num_bytes, entry.stable_key)
     ):
+        # Current-bucket load is the first key: only the least-loaded
+        # participants can win, so rank just those (same result, O(group)
+        # integer scan instead of a key tuple per participant).
+        least_load = min(bucket_load)
+        stored_numel_by_position = job.stored_numel_by_position
         *_key, position = min(
-            (load, -stored_numel, num_bytes, cumulative, position)
-            for position, ((load, num_bytes, cumulative), stored_numel) in enumerate(
-                zip(loads, job.stored_numel_by_position, strict=True)
+            (
+                -stored_numel_by_position[position],
+                loads[position][1],
+                loads[position][2],
+                position,
             )
+            for position, load in enumerate(bucket_load)
+            if load == least_load
         )
         assignments[job.item_index].append((participants[position], job.region))
         load, num_bytes, cumulative = loads[position]
@@ -1274,6 +1315,7 @@ def _assign_balanced_compute_regions(
             num_bytes + job.num_bytes,
             cumulative + job.cost,
         )
+        bucket_load[position] = load + job.cost
 
     updated_cumulative_loads = [cumulative for _load, _num_bytes, cumulative in loads]
     return (
@@ -1282,6 +1324,69 @@ def _assign_balanced_compute_regions(
             for regions in assignments
         ),
         tuple(updated_cumulative_loads),
+    )
+
+
+def _assign_contiguous_compute_regions(
+    compute_layouts: Sequence[_ParameterComputeLayout],
+    domains: Sequence[_DTensorStorageDomain | None],
+    *,
+    group: _RedistributionGroup,
+    cumulative_loads: Sequence[int],
+    ns_steps_by_group: Sequence[int],
+) -> tuple[tuple[tuple[_ComputeRegionMapping, ...], ...], tuple[int, ...]]:
+    """Give each participant one contiguous range of a bucket's compute chunks.
+
+    Chunks are taken in (FQN, chunk index) order and split into one range per
+    participant, sizes differing by at most one. Cost does not affect the
+    assignment; loads are still accumulated for later balanced buckets.
+    """
+    participants = group.participants
+    num_participants = len(participants)
+    position_of = {
+        participant: position for position, participant in enumerate(participants)
+    }
+    loads = list(cumulative_loads)
+    chunks = []
+    for index, (layout, domain) in enumerate(
+        zip(compute_layouts, domains, strict=True)
+    ):
+        ns_steps = ns_steps_by_group[layout.group_index]
+        if layout.storage_is_compute_ready:
+            for participant, cost in _compute_ready_costs(
+                layout, participants, ns_steps
+            ).items():
+                loads[position_of[participant]] += cost
+            continue
+        assert domain is not None
+        logical_shape, _storage_regions = domain
+        for region in _compute_chunk_regions(
+            layout.compute_sharding,
+            logical_shape,
+            num_participants=num_participants,
+        ):
+            if not region.numel:
+                continue
+            cost = sum(
+                _estimate_muon_compute_cost(view.shape, ns_steps)
+                for view in _matrix_batch_views_for_regions(
+                    layout.compute_sharding, (region,)
+                )
+            )
+            chunks.append((layout.fqn, index, region, cost))
+
+    assignments: list[list[_ComputeRegionMapping]] = [[] for _layout in compute_layouts]
+    chunks.sort(key=lambda chunk: chunk[0])
+    for chunk_index, (_fqn, index, region, cost) in enumerate(chunks):
+        position = chunk_index * num_participants // len(chunks)
+        assignments[index].append((participants[position], region))
+        loads[position] += cost
+    return (
+        tuple(
+            tuple(sorted(regions, key=lambda entry: entry[1].offsets))
+            for regions in assignments
+        ),
+        tuple(loads),
     )
 
 
@@ -1502,17 +1607,21 @@ def _resolve_storage_to_compute_transition(
                 f"BlockShard instead of Shard on mesh axes {shard_axes}"
             )
 
+    # Replicated compute is supported where storage is already replicated:
+    # every holder updates its own full copy, with no exchange.
     replicated_axes = [
         mesh_axis_names[storage_mesh_axis]
         for storage_mesh_axis, sharding in (
             applicable_compute_shardings_by_storage_mesh_axis.items()
         )
         if type(sharding) is Replicate
+        and type(param.placements[storage_mesh_axis]) is not Replicate
     ]
     if replicated_axes:
         raise NotImplementedError(
             f"Muon parameter {fqn!r} requests explicit replicated compute on "
-            f"mesh axes {replicated_axes}; replicated compute is not implemented"
+            f"mesh axes {replicated_axes} whose storage is not replicated; "
+            "replicated compute is only implemented for replicated storage"
         )
 
     normalized_target_sharding_by_storage_mesh_axis: dict[
@@ -1694,6 +1803,13 @@ def _resolve_storage_to_compute_transition(
         compute_sharding = block_shard if block_shard is not None else Shard(0)
     elif applicable_owned_storage_mesh_axes:
         compute_sharding = Owned()
+    elif not transport_mesh_axes and all(
+        type(target_sharding) is Replicate
+        for _axis_name, target_sharding in resolved_target_signature
+    ):
+        # Replicated storage computed in place: every rank holds the whole
+        # matrix and updates it.
+        compute_sharding = Replicate()
     else:
         raise ValueError(f"unsupported storage-to-compute layout for {fqn!r}")
 
