@@ -182,19 +182,25 @@ def _pack(
         ),
         key=lambda entry: entry[0],
     )
-    pieces = []
+    gaps = []
     cursor = 0
-    for buffer_offset, index, region in spans:
-        if buffer_offset > cursor:
-            pieces.append(torch.zeros(buffer_offset - cursor, dtype=dtype, device=device))
+    for buffer_offset, _, region in spans:
+        gaps.append(buffer_offset - cursor)
+        cursor = buffer_offset + region.numel
+    gaps.append(schedule.input_buffer_numel - cursor)
+    # One zeros tensor sliced for every gap: an owner gathering a matrix from
+    # every rank can have a gap per piece, and on TPU eager each separate
+    # torch.zeros is its own program (launch-bound at ~1024 per bucket).
+    zeros = torch.zeros(max(gaps, default=0), dtype=dtype, device=device)
+    pieces = []
+    for gap, (_, index, region) in zip(gaps, spans):
+        if gap > 0:
+            pieces.append(zeros[:gap])
         source = sources[index]
         assert source is not None
         pieces.append(_tensor_region_view(source, region).reshape(-1))
-        cursor = buffer_offset + region.numel
-    if schedule.input_buffer_numel > cursor:
-        pieces.append(
-            torch.zeros(schedule.input_buffer_numel - cursor, dtype=dtype, device=device)
-        )
+    if gaps[-1] > 0:
+        pieces.append(zeros[: gaps[-1]])
     if not pieces:
         return torch.empty(0, dtype=dtype, device=device)
     if all(piece.numel() % _ROW_WIDTH == 0 for piece in pieces):
