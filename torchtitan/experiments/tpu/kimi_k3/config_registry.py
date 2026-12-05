@@ -355,6 +355,8 @@ def _k3_dist_muon_optimizer(
                   fqn: layout for d in layer_fqns for fqn, layout in d.items()
               },
               "bucket_configs": tuple(buckets),
+              # Each (source, destination) pair sends only its own bytes.
+              "all_to_all": "ragged",
           }
       },
   )

@@ -25,6 +25,7 @@ from typing import Any, Generic, TypeAlias
 import torch
 from torch import Tensor
 
+from ._optimizer_reshard_ragged import _RaggedAllToAll
 from ._optimizer_reshard_schedule import (
     _BucketPlan,
     _ItemT,
@@ -108,10 +109,19 @@ def _execute_packed_all_to_all(
     *,
     output: Tensor,
     input: Tensor,
+    ragged_all_to_all: _RaggedAllToAll | None = None,
 ) -> None:
     if not schedule.has_remote_transfers:
         output[: schedule.output_buffer_numel].copy_(
             input[: schedule.input_buffer_numel]
+        )
+        return
+    if schedule.ragged is not None:
+        # The ragged exchange returns a fresh flat buffer; copy it into the
+        # reserved output.
+        assert ragged_all_to_all is not None
+        output[: schedule.output_buffer_numel].copy_(
+            ragged_all_to_all(schedule, input[: schedule.input_buffer_numel])
         )
         return
     torch.distributed.all_to_all_single(
@@ -285,11 +295,13 @@ class _CommunicationContext:
     device: torch.device
     transfer_stream: torch.Stream
     slots: tuple[_PipelineSlot, ...]
+    ragged_all_to_all: _RaggedAllToAll | None = None
 
     @classmethod
     def create(
         cls,
         device: torch.device,
+        ragged_all_to_all: _RaggedAllToAll | None = None,
     ) -> _CommunicationContext:
         if device.type == "cpu":
             transfer_stream = torch.cpu.Stream(priority=0)
@@ -308,6 +320,7 @@ class _CommunicationContext:
             device=device,
             transfer_stream=transfer_stream,
             slots=tuple(create_slot() for _ in range(_NUM_PIPELINE_SLOTS)),
+            ragged_all_to_all=ragged_all_to_all,
         )
 
 
@@ -349,11 +362,15 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
     def __init__(
         self,
         device: torch.device,
+        *,
+        ragged: bool = False,
     ) -> None:
         # pyrefly: ignore [read-only]
         self._device = device
         self._context: _CommunicationContext | None = None
         self._local_slot = _BufferSlot()
+        # Plans built with RAGGED_ALIGNMENT carry ragged layouts.
+        self._ragged_all_to_all = _RaggedAllToAll() if ragged else None
 
     def reserve_buffers(
         self,
@@ -369,7 +386,9 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         if context is None and any(
             isinstance(plan, _RedistributionBucketPlan) for plan in plans
         ):
-            context = _CommunicationContext.create(self._device)
+            context = _CommunicationContext.create(
+                self._device, self._ragged_all_to_all
+            )
             created_context = True
 
         compute_stream = _current_stream(self._device)
@@ -609,6 +628,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                 plan.storage_to_compute_schedule,
                 output=compute_fragment_buffer,
                 input=storage_buffer,
+                ragged_all_to_all=context.ragged_all_to_all,
             )
             slot.compute_input_ready.record(transfer)
         return work
@@ -660,6 +680,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                 input=work.compute_fragment_buffer[
                     work.plan.compute_to_storage_offset :
                 ],
+                ragged_all_to_all=context.ragged_all_to_all,
             )
             _finalize_redistributed(work, work.slot.buffers, finalize=finalize)
             work.slot.done.record(transfer)

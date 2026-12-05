@@ -11,6 +11,7 @@ from __future__ import annotations
 import bisect
 import fnmatch
 import hashlib
+import itertools
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -741,6 +742,28 @@ class _PackedSpan:
 
 
 @dataclass(frozen=True, slots=True)
+class _RaggedAllToAllLayout:
+    """One participant's static ragged all-to-all layout, in rows.
+
+    A row is ``row_width`` elements; lists are indexed by position in the
+    process group (not global rank). Segments are packed in position order,
+    each rounded up to whole alignment units. ``output_offsets[j]`` is where
+    this participant's segment starts in participant ``j``'s output, as the
+    ragged all-to-all expects from the sender. ``input_rows`` /
+    ``output_rows`` are the largest volume any participant sends / receives,
+    so every rank uses the same buffer shapes.
+    """
+
+    row_width: int
+    input_offsets: tuple[int, ...]
+    send_sizes: tuple[int, ...]
+    output_offsets: tuple[int, ...]
+    recv_sizes: tuple[int, ...]
+    input_rows: int
+    output_rows: int
+
+
+@dataclass(frozen=True, slots=True)
 class _PackedAllToAllSchedule:
     process_group: dist.ProcessGroup
     participants: tuple[int, ...]
@@ -750,10 +773,20 @@ class _PackedAllToAllSchedule:
     output_split_sizes: list[int]
     input_spans_by_parameter: tuple[tuple[_PackedSpan, ...], ...]
     output_spans_by_parameter: tuple[tuple[_PackedSpan, ...], ...]
+    ragged: _RaggedAllToAllLayout | None = None
     input_buffer_numel: int = field(init=False)
     output_buffer_numel: int = field(init=False)
 
     def __post_init__(self) -> None:
+        if self.ragged is not None:
+            width = self.ragged.row_width
+            object.__setattr__(
+                self, "input_buffer_numel", self.ragged.input_rows * width
+            )
+            object.__setattr__(
+                self, "output_buffer_numel", self.ragged.output_rows * width
+            )
+            return
         object.__setattr__(self, "input_buffer_numel", sum(self.input_split_sizes))
         object.__setattr__(self, "output_buffer_numel", sum(self.output_split_sizes))
         if (
@@ -854,8 +887,14 @@ def _build_packed_all_to_all_schedule(
     direction: _RedistributionDirection,
     process_group: dist.ProcessGroup,
     local_participant: int,
+    ragged_alignment: tuple[int, int] | None = None,
 ) -> _PackedAllToAllSchedule:
-    """Build this participant's packed all-to-all schedule from route plans."""
+    """Build this participant's packed all-to-all schedule from route plans.
+
+    With ``ragged_alignment = (alignment, row_width)``, each pair keeps its
+    payload rounded up to ``alignment`` elements and the schedule carries a
+    static ragged all-to-all layout (``_RaggedAllToAllLayout``).
+    """
     participants = redistribution_plans[0].participants
     routes_by_parameter = tuple(direction.routes(plan) for plan in redistribution_plans)
     transfers_by_parameter = tuple(
@@ -868,14 +907,24 @@ def _build_packed_all_to_all_schedule(
     # with the same buffer sizes. Every participant derives the same pair
     # sizes from the global routes, so no communication is needed.
     split_stride = None
-    if _requires_equal_all_to_all_splits(process_group):
+    ragged = None
+    input_starts: list[int] | None = None
+    output_starts: list[int] | None = None
+    if ragged_alignment is not None or _requires_equal_all_to_all_splits(
+        process_group
+    ):
         pair_numel: dict[tuple[int, int], int] = {}
         for transfers in transfers_by_parameter:
             for source, destination, source_region, _region in transfers:
                 pair_numel[source, destination] = (
                     pair_numel.get((source, destination), 0) + source_region.numel
                 )
-        split_stride = max(pair_numel.values(), default=0)
+        if ragged_alignment is not None:
+            ragged, input_starts, output_starts = _ragged_all_to_all_layout(
+                pair_numel, participants, local_participant, *ragged_alignment
+            )
+        else:
+            split_stride = max(pair_numel.values(), default=0)
 
     # This participant's sends grouped by destination and receives grouped by
     # source, each in (parameter, transfer) order.
@@ -894,12 +943,15 @@ def _build_packed_all_to_all_schedule(
 
     def pack(
         regions_by_peer: dict[int, list[tuple[int, _TensorRegion]]],
+        starts: list[int] | None,
     ) -> tuple[list[int], list[tuple[int, _PackedSpan]]]:
         split_sizes = []
         spans = []
         cursor = 0
         for peer_index, peer in enumerate(participants):
-            if split_stride is not None:
+            if starts is not None:
+                cursor = starts[peer_index]
+            elif split_stride is not None:
                 cursor = peer_index * split_stride
             split_start = cursor
             for parameter_index, region in regions_by_peer.get(peer, ()):
@@ -910,8 +962,8 @@ def _build_packed_all_to_all_schedule(
             )
         return split_sizes, spans
 
-    input_split_sizes, input_spans = pack(sends)
-    output_split_sizes, output_spans = pack(receives)
+    input_split_sizes, input_spans = pack(sends, input_starts)
+    output_split_sizes, output_spans = pack(receives, output_starts)
 
     return _PackedAllToAllSchedule(
         process_group=process_group,
@@ -930,6 +982,66 @@ def _build_packed_all_to_all_schedule(
         output_spans_by_parameter=_packed_spans_by_parameter(
             output_spans, len(redistribution_plans)
         ),
+        ragged=ragged,
+    )
+
+
+def _ragged_all_to_all_layout(
+    pair_numel: dict[tuple[int, int], int],
+    participants: tuple[int, ...],
+    local_participant: int,
+    alignment: int,
+    row_width: int,
+) -> tuple[_RaggedAllToAllLayout, list[int], list[int]]:
+    """Static ragged all-to-all layout from the global (source, destination) sizes.
+
+    Every rank derives it from the same global pair sizes, so no
+    communication is needed. Returns this participant's layout and the
+    element offsets of its send segments (by destination) and receive
+    segments (by source).
+    """
+    if alignment % row_width:
+        raise ValueError("ragged alignment must be a multiple of the row width")
+    position = {participant: index for index, participant in enumerate(participants)}
+    rows_per_unit = alignment // row_width
+    num = len(participants)
+    local = position[local_participant]
+    send_sizes = [0] * num
+    recv_sizes = [0] * num
+    sent_rows = [0] * num
+    received_rows = [0] * num
+    # Rows each destination receives from sources ordered before this
+    # participant: where this participant's segment starts in its output.
+    received_before_local = [0] * num
+    for (source, destination), numel in sorted(
+        pair_numel.items(),
+        key=lambda entry: (position[entry[0][0]], position[entry[0][1]]),
+    ):
+        rows = -(-numel // alignment) * rows_per_unit
+        source_index, destination_index = position[source], position[destination]
+        sent_rows[source_index] += rows
+        received_rows[destination_index] += rows
+        if source_index < local:
+            received_before_local[destination_index] += rows
+        if source_index == local:
+            send_sizes[destination_index] = rows
+        if destination_index == local:
+            recv_sizes[source_index] = rows
+    input_offsets = list(itertools.accumulate(send_sizes, initial=0))[:-1]
+    output_starts = list(itertools.accumulate(recv_sizes, initial=0))[:-1]
+    layout = _RaggedAllToAllLayout(
+        row_width=row_width,
+        input_offsets=tuple(input_offsets),
+        send_sizes=tuple(send_sizes),
+        output_offsets=tuple(received_before_local),
+        recv_sizes=tuple(recv_sizes),
+        input_rows=max(sent_rows, default=0),
+        output_rows=max(received_rows, default=0),
+    )
+    return (
+        layout,
+        [offset * row_width for offset in input_offsets],
+        [offset * row_width for offset in output_starts],
     )
 
 
@@ -1233,6 +1345,7 @@ def _build_bucket_plans(
         Sequence[Sequence[_RedistributionPlan | None]],
     ],
     get_compute_dtype: Callable[[_ItemT], torch.dtype],
+    ragged_alignment: tuple[int, int] | None = None,
 ) -> _BucketPlanningResult[_ItemT]:
     """Build ordered optimizer bucket plans with and without redistribution.
 
@@ -1358,12 +1471,14 @@ def _build_bucket_plans(
             direction=_RedistributionDirection.STORAGE_TO_COMPUTE,
             process_group=group.process_group,
             local_participant=group.local_participant,
+            ragged_alignment=ragged_alignment,
         )
         compute_to_storage_schedule = _build_packed_all_to_all_schedule(
             redistribution_plans_tuple,
             direction=_RedistributionDirection.COMPUTE_TO_STORAGE,
             process_group=group.process_group,
             local_participant=group.local_participant,
+            ragged_alignment=ragged_alignment,
         )
         plans.append(
             _RedistributionBucketPlan(
