@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import bisect
 import fnmatch
 import hashlib
 import math
@@ -327,10 +328,15 @@ def _validate_redistribution_plan(plan: _RedistributionPlan) -> None:
     compute_by_participant = {
         partition.participant: partition for partition in plan.compute_partitions
     }
+    source_routes_by_participant: dict[int, list[_TensorRegionRoute]] = {}
+    destination_routes_by_participant: dict[int, list[_TensorRegionRoute]] = {}
+    for route in routes:
+        for participant in route.source.participants:
+            source_routes_by_participant.setdefault(participant, []).append(route)
+        for participant in route.destination.participants:
+            destination_routes_by_participant.setdefault(participant, []).append(route)
     for participant in plan.participants:
-        source_routes = tuple(
-            route for route in routes if participant in route.source.participants
-        )
+        source_routes = source_routes_by_participant.get(participant, ())
         _validate_regions_cover_partition(
             tuple(route.logical_region for route in source_routes),
             storage_by_participant[participant].logical_regions,
@@ -343,9 +349,7 @@ def _validate_redistribution_plan(plan: _RedistributionPlan) -> None:
             direction=f"storage source tensor {participant}",
         )
 
-        destination_routes = tuple(
-            route for route in routes if participant in route.destination.participants
-        )
+        destination_routes = destination_routes_by_participant.get(participant, ())
         _validate_regions_cover_partition(
             tuple(route.logical_region for route in destination_routes),
             compute_by_participant[participant].logical_regions,
@@ -381,14 +385,37 @@ def _validate_disjoint_regions_in_bounds(
         f"{direction} regions must be in bounds",
     )
 
-    positive_regions = sorted(
-        (region for region in regions if region.numel),
-        key=lambda region: region.offsets,
+    positive_regions = [region for region in regions if region.numel]
+    if len(positive_regions) < 2:
+        return
+    # Sweep along the first dim on which the regions' offsets differ: once a
+    # later region starts past ``first``'s end on that dim, so do all after it.
+    # (Sweeping dim 0 is quadratic for column shards, whose regions all start
+    # at row 0: 1M pairs per tensor at 1024 ranks.)
+    sweep_dim = next(
+        (
+            dim
+            for dim in range(len(bounds_shape))
+            if len({region.offsets[dim] for region in positive_regions}) > 1
+        ),
+        0,
     )
+    positive_regions.sort(
+        key=lambda region: (
+            region.offsets[sweep_dim] if bounds_shape else 0,
+            region.offsets,
+        )
+    )
+    if _disjoint_along_one_dim(positive_regions):
+        return
     for index, first in enumerate(positive_regions):
         for other_index in range(index + 1, len(positive_regions)):
             second = positive_regions[other_index]
-            if bounds_shape and second.offsets[0] >= first.offsets[0] + first.shape[0]:
+            if (
+                bounds_shape
+                and second.offsets[sweep_dim]
+                >= first.offsets[sweep_dim] + first.shape[sweep_dim]
+            ):
                 break
             _require_valid_plan(
                 not all(
@@ -407,6 +434,31 @@ def _validate_disjoint_regions_in_bounds(
                 ),
                 "overlapping logical tensor regions are not supported",
             )
+
+
+def _disjoint_along_one_dim(regions: list[_TensorRegion]) -> bool:
+    """Whether sorted regions share every extent but one dim's and tile it
+    without overlap (exact, O(n)); False means "check pairwise"."""
+    if len(regions) < 2:
+        return True
+    first = regions[0]
+    varying = [
+        dim
+        for dim in range(len(first.offsets))
+        if any(
+            region.offsets[dim] != first.offsets[dim]
+            or region.shape[dim] != first.shape[dim]
+            for region in regions
+        )
+    ]
+    if len(varying) != 1:
+        return False
+    dim = varying[0]
+    ordered = sorted(regions, key=lambda region: region.offsets[dim])
+    return all(
+        previous.offsets[dim] + previous.shape[dim] <= current.offsets[dim]
+        for previous, current in zip(ordered, ordered[1:])
+    )
 
 
 def _validate_tensor_region_partition(
@@ -605,9 +657,28 @@ def _build_region_redistribution_plan(
         for participant in participants
     )
 
+    # Compute regions are disjoint row ranges spanning every trailing dim:
+    # find the ones a storage region's rows overlap by bisection, in their
+    # original order.
+    endpoint_order = sorted(
+        range(len(compute_endpoints)),
+        key=lambda index: compute_endpoints[index][1].offsets[0],
+    )
+    endpoint_starts = [
+        compute_endpoints[index][1].offsets[0] for index in endpoint_order
+    ]
     storage_to_compute_routes = []
     for source_holders, storage_region in storage_regions:
-        for destination, compute_region, packed_offsets in compute_endpoints:
+        if not storage_region.numel:
+            continue
+        row_start = storage_region.offsets[0]
+        row_end = row_start + storage_region.shape[0]
+        first = max(bisect.bisect_right(endpoint_starts, row_start) - 1, 0)
+        last = bisect.bisect_left(endpoint_starts, row_end)
+        for destination, compute_region, packed_offsets in (
+            compute_endpoints[index]
+            for index in sorted(endpoint_order[first:last])
+        ):
             logical_region = _tensor_region_intersection(
                 storage_region,
                 compute_region,
@@ -791,45 +862,37 @@ def _build_packed_all_to_all_schedule(
         for routes in routes_by_parameter
     )
 
-    input_split_sizes = []
-    input_spans = []
-    input_cursor = 0
-    for destination in participants:
-        split_start = input_cursor
-        for parameter_index, transfers in enumerate(transfers_by_parameter):
-            for (
-                source,
-                transfer_destination,
-                source_region,
-                _destination_region,
-            ) in transfers:
-                if source != local_participant or transfer_destination != destination:
-                    continue
-                input_spans.append(
-                    (parameter_index, _PackedSpan(source_region, input_cursor))
+    # This participant's sends grouped by destination and receives grouped by
+    # source, each in (parameter, transfer) order.
+    sends: dict[int, list[tuple[int, _TensorRegion]]] = {}
+    receives: dict[int, list[tuple[int, _TensorRegion]]] = {}
+    for parameter_index, transfers in enumerate(transfers_by_parameter):
+        for source, destination, source_region, destination_region in transfers:
+            if source == local_participant:
+                sends.setdefault(destination, []).append(
+                    (parameter_index, source_region)
                 )
-                input_cursor += source_region.numel
-        input_split_sizes.append(input_cursor - split_start)
+            if destination == local_participant:
+                receives.setdefault(source, []).append(
+                    (parameter_index, destination_region)
+                )
 
-    output_split_sizes = []
-    output_spans = []
-    output_cursor = 0
-    for source in participants:
-        split_start = output_cursor
-        for parameter_index, transfers in enumerate(transfers_by_parameter):
-            for (
-                transfer_source,
-                destination,
-                _source_region,
-                destination_region,
-            ) in transfers:
-                if transfer_source != source or destination != local_participant:
-                    continue
-                output_spans.append(
-                    (parameter_index, _PackedSpan(destination_region, output_cursor))
-                )
-                output_cursor += destination_region.numel
-        output_split_sizes.append(output_cursor - split_start)
+    def pack(
+        regions_by_peer: dict[int, list[tuple[int, _TensorRegion]]],
+    ) -> tuple[list[int], list[tuple[int, _PackedSpan]]]:
+        split_sizes = []
+        spans = []
+        cursor = 0
+        for peer in participants:
+            split_start = cursor
+            for parameter_index, region in regions_by_peer.get(peer, ()):
+                spans.append((parameter_index, _PackedSpan(region, cursor)))
+                cursor += region.numel
+            split_sizes.append(cursor - split_start)
+        return split_sizes, spans
+
+    input_split_sizes, input_spans = pack(sends)
+    output_split_sizes, output_spans = pack(receives)
 
     return _PackedAllToAllSchedule(
         process_group=process_group,
@@ -851,10 +914,24 @@ def _build_packed_all_to_all_schedule(
     )
 
 
+# Per-mesh rank order and rank -> flat index, keyed by the mesh object (meshes
+# are long-lived; planning queries them once per parameter and participant).
+_mesh_rank_cache: dict[int, tuple[DeviceMesh, tuple[int, ...], dict[int, int]]] = {}
+
+
+def _cached_mesh_ranks(mesh: DeviceMesh) -> tuple[tuple[int, ...], dict[int, int]]:
+    cached = _mesh_rank_cache.get(id(mesh))
+    if cached is None or cached[0] is not mesh:
+        ranks = tuple(mesh.mesh.flatten().tolist())
+        cached = (mesh, ranks, {rank: index for index, rank in enumerate(ranks)})
+        _mesh_rank_cache[id(mesh)] = cached
+    return cached[1], cached[2]
+
+
 def _device_mesh_ranks(mesh: DeviceMesh) -> tuple[int, ...]:
     # Process groups can canonicalize rank order, but DeviceMesh order defines
     # which logical shard each global rank holds.
-    return tuple(mesh.mesh.flatten().tolist())
+    return _cached_mesh_ranks(mesh)[0]
 
 
 def _redistribution_group(mesh: DeviceMesh) -> _RedistributionGroup:
@@ -874,7 +951,7 @@ def _device_mesh_coordinate(
     participant: int,
 ) -> list[int]:
     mesh_shape = tuple(mesh.shape)
-    flat_mesh_index = _device_mesh_ranks(mesh).index(participant)
+    flat_mesh_index = _cached_mesh_ranks(mesh)[1][participant]
     mesh_coordinate = [0] * len(mesh_shape)
     for mesh_axis in range(len(mesh_shape) - 1, -1, -1):
         flat_mesh_index, mesh_coordinate[mesh_axis] = divmod(
