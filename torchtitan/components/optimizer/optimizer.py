@@ -4,10 +4,11 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import fnmatch
 import json
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast, Generic, Literal, overload, Protocol, TypeVar
 
@@ -15,11 +16,16 @@ import torch
 import torch.nn as nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl
 from torch.distributed.checkpoint.stateful import Stateful
+from torch.distributed.tensor import DTensor
 from torch.optim import Optimizer
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import Configurable
 from torchtitan.distributed import ParallelDims
-from torchtitan.distributed.flex_shard import build_dist_muon
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, DistMuon
+from torchtitan.distributed.flex_shard.dist_muon import (
+    _resolve_storage_to_compute_transition,
+)
+from torchtitan.distributed.utils import build_transport_meshes
 from torchtitan.tools.logging import logger
 
 from .utils import (
@@ -38,6 +44,71 @@ __all__ = [
     "register_moe_load_balancing_hook",
     "set_moe_routing_metric_tensors",
 ]
+
+
+def build_dist_muon(
+    params: Iterable[dict[str, Any]],
+    *,
+    compute_sharding_by_fqn: Mapping[str, ComputeLayout],
+    bucket_configs: Sequence[BucketConfig],
+    **kwargs: Any,
+) -> DistMuon:
+    """Build FlexShard ``DistMuon`` with the transport meshes its buckets need.
+
+    The fork's counterpart of upstream's ``DistMuon.Config`` wrapper
+    (pytorch/torchtitan#5678), for the fork's factory-based
+    ``OptimizersContainer``, which has no parallelism context. Upstream asks
+    ``ParallelismContext.build_optimizer_meshes`` for the combined DP/TP axes
+    implied by the parallelism degrees; here each bucket's transport axes come
+    from the storage layout of its first redistributed parameter (e.g.
+    ``(dp_shard, tp)`` under FSDP x TP). Each combined transport gets a 1D
+    mesh, passed to ``DistMuon`` as ``transport_meshes``; single-axis
+    transports reuse their storage group. No NCCL CTA cap.
+    """
+    param_groups = tuple(params)
+    named_parameters = [
+        (fqn, param)
+        for group in param_groups
+        for fqn, param in zip(group["param_names"], group["params"], strict=True)
+        if isinstance(param, DTensor)
+    ]
+    transports = []
+    for bucket in bucket_configs:
+        for fqn, param in named_parameters:
+            layout = compute_sharding_by_fqn.get(fqn)
+            if layout is None or not any(
+                fnmatch.fnmatchcase(fqn, pattern) for pattern in bucket.patterns
+            ):
+                continue
+            # TODO: private FlexShard API; merged upstream dropped the public
+            # redistribution_mesh_axes query and sizes its transport meshes from
+            # the parallelism degrees instead.
+            axes = _resolve_storage_to_compute_transition(
+                fqn, param, layout
+            ).redistribution_storage_mesh_axes
+            if axes:
+                mesh_axis_names = param.device_mesh.mesh_dim_names
+                assert mesh_axis_names is not None
+                if len(axes) > 1:
+                    transports.append(
+                        (
+                            param.device_mesh,
+                            tuple(mesh_axis_names[axis] for axis in axes),
+                        )
+                    )
+                break
+    # DistMuon picks each bucket's mesh by rank set, so keep one mesh per set.
+    transport_mesh_by_ranks = {
+        tuple(mesh.mesh.tolist()): mesh
+        for mesh in build_transport_meshes(transports, max_ctas=None)
+    }
+    return DistMuon(
+        param_groups,
+        compute_sharding_by_fqn=compute_sharding_by_fqn,
+        bucket_configs=bucket_configs,
+        transport_meshes=tuple(transport_mesh_by_ranks.values()),
+        **kwargs,
+    )
 
 
 @dataclass(kw_only=True, slots=True)
