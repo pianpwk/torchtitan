@@ -1224,15 +1224,25 @@ def _assign_balanced_compute_regions(
         (load, 0, cumulative_loads[position] + load)
         for position, load in enumerate(bucket_loads)
     ]
+    bucket_load = [load for load, _num_bytes, _cumulative in loads]
     assignments: list[list[_ComputeRegionMapping]] = [[] for _layout in compute_layouts]
     for job in sorted(
         jobs, key=lambda entry: (-entry.cost, -entry.num_bytes, entry.stable_key)
     ):
+        # Current-bucket load is the first key: only the least-loaded
+        # participants can win, so rank just those (same result, O(group)
+        # integer scan instead of a key tuple per participant).
+        least_load = min(bucket_load)
+        stored_numel_by_position = job.stored_numel_by_position
         *_key, position = min(
-            (load, -stored_numel, num_bytes, cumulative, position)
-            for position, ((load, num_bytes, cumulative), stored_numel) in enumerate(
-                zip(loads, job.stored_numel_by_position, strict=True)
+            (
+                -stored_numel_by_position[position],
+                loads[position][1],
+                loads[position][2],
+                position,
             )
+            for position, load in enumerate(bucket_load)
+            if load == least_load
         )
         assignments[job.item_index].append((participants[position], job.region))
         load, num_bytes, cumulative = loads[position]
@@ -1241,6 +1251,7 @@ def _assign_balanced_compute_regions(
             num_bytes + job.num_bytes,
             cumulative + job.cost,
         )
+        bucket_load[position] = load + job.cost
 
     updated_cumulative_loads = [cumulative for _load, _num_bytes, cumulative in loads]
     return (
