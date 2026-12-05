@@ -419,6 +419,8 @@ def _k3_dist_muon_optimizer(
               "all_to_all": "ragged",
               # Fresh concatenated buffers, [rows, 128] exchanges.
               "runtime": "concat",
+              # Each bucket's work between its exchanges as compiled programs.
+              "compile_regions": True,
           }
       },
   )

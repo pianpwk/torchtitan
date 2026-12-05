@@ -16,13 +16,20 @@ on the caller stream.
 Every exchange is a ragged all-to-all with static offsets on ``[rows, 128]``
 buffers (``_RaggedAllToAll``): a ``[rows, 128]`` view is a bitcast of the
 packed bytes in TPU's 2-D tiling, so the collective needs no relayout.
+
+With ``compile_regions``, each bucket's work between its exchanges runs as
+one ``torch.compile`` program per region instead of one eager program per
+op; the exchanges stay eager between the regions.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
-from typing import Generic
+import types
+import warnings
+from collections.abc import Callable, Hashable, Sequence
+from dataclasses import dataclass
+from typing import Any, Generic, Protocol, TypeAlias
 
 import torch
 from torch import Tensor
@@ -43,6 +50,55 @@ from ._optimizer_reshard_schedule import (
 __all__: list[str] = []
 
 
+_TensorSpec: TypeAlias = tuple[torch.Size, torch.dtype, torch.device]
+
+
+class _RegionKernels(Protocol[_ItemT]):
+    """A bucket's per-phase work for compiled regions: eager input gathering
+    plus pure functions of a static spec and explicit tensors.
+
+    ``prepare_inputs`` / ``finalize_inputs`` run eagerly every step and
+    return the tensors (a pytree) that the phase reads or updates in place,
+    e.g. gradients and momentum buffers, or parameters and per-step scalars.
+
+    ``*_spec(items)`` returns a hashable description of everything the phase
+    bakes into a program for these items besides its tensor arguments (item
+    count, matrix views, constants, indices into per-step scalars, ...) and
+    the shapes and dtypes of the tensors its ``*_inputs`` return. Regions
+    with equal specs share one compiled program, so a spec must determine the
+    phase's computation completely: ``prepare(spec, inputs)`` returns the
+    prepared tensors (storage dtype and local shape), ``compute(spec,
+    tensors)`` updates every compute tensor in place and ``finalize(spec,
+    inputs, updates)`` consumes the storage updates without writing to them
+    (they can be views of the region's received buffer). Anything that
+    changes between steps (e.g. a learning rate) must arrive as a tensor.
+    """
+
+    def prepare_inputs(self, items: Sequence[_ItemT]) -> Any:
+        ...
+
+    def finalize_inputs(self, items: Sequence[_ItemT]) -> Any:
+        ...
+
+    def prepare_spec(self, items: Sequence[_ItemT]) -> Hashable:
+        ...
+
+    def compute_spec(self, items: Sequence[_ItemT]) -> Hashable:
+        ...
+
+    def finalize_spec(self, items: Sequence[_ItemT]) -> Hashable:
+        ...
+
+    def prepare(self, spec: Any, inputs: Any) -> Sequence[Tensor]:
+        ...
+
+    def compute(self, spec: Any, tensors: Sequence[Tensor]) -> None:
+        ...
+
+    def finalize(self, spec: Any, inputs: Any, updates: Sequence[Tensor]) -> None:
+        ...
+
+
 class _ConcatRedistributionRuntime(Generic[_ItemT]):
     """Execute bucket plans with fresh, concatenated buffers.
 
@@ -53,11 +109,51 @@ class _ConcatRedistributionRuntime(Generic[_ItemT]):
 
     Plans must be built with ``RAGGED_ALIGNMENT``: every exchange is the
     schedule's ragged all-to-all (``_RaggedAllToAll``).
+
+    ``compile_regions`` runs each bucket as compiled regions around its
+    eager exchanges: (a) prepare + cast + pack, (b) unpack + compute + pack,
+    (c) unpack + cast + finalize, and one region (prepare + compute +
+    finalize) for the bucket's local items. ``run`` then needs
+    ``region_kernels`` (see ``_RegionKernels``) in place of the callbacks.
+    Kernel work runs in regions of at most ``max_items_per_region`` items.
+    Regions are keyed by their signature (region kind, the kernels' specs,
+    pack / unpack layouts, dtypes and shapes); regions with equal signatures
+    share one program, across chunks and buckets. Each signature is compiled
+    on first use with static shapes (``dynamic=False``) into its own Dynamo
+    cache, keeping guards on tensor arguments and global state only; a later
+    recompile emits a warning. In-place updates of region arguments
+    (parameters, momentum) are functionalized by AOTAutograd and copied back
+    into the argument tensors after the program. ``compile_backend`` is the
+    ``torch.compile`` backend (e.g. ``"tpu"``); ``None`` picks ``"tpu"`` on
+    TPU devices and the default backend elsewhere.
     """
 
-    def __init__(self, device: torch.device) -> None:
+    def __init__(
+        self,
+        device: torch.device,
+        *,
+        compile_regions: bool = False,
+        compile_backend: str | None = None,
+        max_items_per_region: int = 8,
+    ) -> None:
+        if compile_backend is not None and not compile_regions:
+            raise ValueError("compile_backend requires compile_regions")
+        if max_items_per_region < 1:
+            raise ValueError("max_items_per_region must be positive")
         self._device = device
         self._all_to_all = _RaggedAllToAll()
+        self._compile_regions = compile_regions
+        if compile_backend is None:
+            compile_backend = "tpu" if device.type == "tpu" else "inductor"
+        self._compile_backend = compile_backend
+        self._max_items_per_region = max_items_per_region
+        # Compiled program calls by plan id, with the plan.
+        self._bucket_regions: dict[int, tuple[object, _BucketRegions]] = {}
+        # Compiled program by region key: the raw function (whose code object
+        # holds the Dynamo cache) and the compiled callable.
+        self._compiled: dict[Hashable, tuple[Callable[..., Any], Callable[..., Any]]] = {}
+        self._kernels: _RegionKernels[_ItemT] | None = None
+        self._warned_recompiles: set[Hashable] = set()
 
     def reserve_buffers(
         self,
@@ -67,7 +163,9 @@ class _ConcatRedistributionRuntime(Generic[_ItemT]):
             [_ItemT], tuple[torch.Size, torch.dtype, torch.device]
         ],
     ) -> None:
-        pass
+        # New plans (construction, checkpoint load): region signatures are
+        # per plan; compiled programs stay valid for equal signatures.
+        self._bucket_regions.clear()
 
     def release_buffers(self) -> None:
         pass
@@ -82,7 +180,13 @@ class _ConcatRedistributionRuntime(Generic[_ItemT]):
         prepare: Callable[[_ItemT, Tensor], None],
         compute: Callable[[_ItemT, Tensor], None],
         finalize: Callable[[_ItemT, Tensor], None],
+        region_kernels: _RegionKernels[_ItemT] | None = None,
     ) -> None:
+        if self._compile_regions:
+            if region_kernels is None:
+                raise ValueError("compile_regions requires region_kernels")
+            self._run_compiled(plans, region_kernels)
+            return
         for plan in plans:
             for item in _local_items(plan):
                 shape, dtype, device = local_tensor_spec(item)
@@ -158,9 +262,353 @@ class _ConcatRedistributionRuntime(Generic[_ItemT]):
             )
             finalize(item, update.to(plan.dtype))
 
+    def _run_compiled(
+        self,
+        plans: Sequence[_BucketPlan[_ItemT]],
+        kernels: _RegionKernels[_ItemT],
+    ) -> None:
+        """``run`` with each bucket's non-exchange work in compiled regions."""
+        if kernels is not self._kernels:
+            # Compiled regions call the kernels they were built with.
+            self._kernels = kernels
+            self._bucket_regions.clear()
+            self._compiled.clear()
+        for plan in plans:
+            regions = self._regions_of(plan)
+            for key, items in regions.local:
+                self._call(
+                    key, kernels.prepare_inputs(items), kernels.finalize_inputs(items)
+                )
+            if not isinstance(plan, _RedistributionBucketPlan):
+                continue
+            prepared: list[Tensor] = []
+            for key, items in regions.prepare:
+                prepared.extend(self._call(key, kernels.prepare_inputs(items)))
+            received = self._all_to_all(
+                plan.storage_to_compute_schedule,
+                self._call(regions.pack_to_compute, prepared),
+            )
+            del prepared
+            computed = list(self._call(regions.unpack_compute, received))
+            del received
+            for key, (start, stop) in regions.compute:
+                self._call(key, computed[start:stop])
+            packed = self._call(regions.pack_to_storage, computed)
+            del computed
+            returned = self._all_to_all(plan.compute_to_storage_schedule, packed)
+            del packed
+            updates = list(self._call(regions.unpack_storage, returned))
+            del returned
+            for key, items, (start, stop) in regions.finalize:
+                self._call(key, updates[start:stop], kernels.finalize_inputs(items))
+
+    def _regions_of(self, plan: _BucketPlan[_ItemT]) -> _BucketRegions:
+        """``plan``'s regions, built on first use."""
+        entry = self._bucket_regions.get(id(plan))
+        if entry is None or entry[0] is not plan:
+            assert self._kernels is not None
+            entry = (
+                plan,
+                _bucket_regions(self._kernels, plan, self._max_items_per_region),
+            )
+            self._bucket_regions[id(plan)] = entry
+        return entry[1]
+
+    def _call(self, key: Hashable, *args: Any) -> Any:
+        entry = self._compiled.get(key)
+        if entry is None:
+            entry = self._compile(key)
+        else:
+            self._check_recompiles(key, entry[0])
+        return entry[1](*args)
+
+    def _compile(self, key: Hashable) -> tuple[Callable[..., Any], Callable[..., Any]]:
+        assert self._kernels is not None
+        function = _with_own_code(_region_function(self._kernels, key))
+        compiled = torch.compile(
+            function,
+            backend=self._compile_backend,
+            fullgraph=True,
+            dynamic=False,
+            # Everything but the tensor arguments is in the key.
+            options={"guard_filter_fn": torch.compiler.keep_portable_guards_unsafe},
+        )
+        entry = (function, compiled)
+        self._compiled[key] = entry
+        return entry
+
+    def _check_recompiles(self, key: Hashable, function: Callable) -> None:
+        if key in self._warned_recompiles:
+            return
+        num_entries = len(
+            torch._dynamo.eval_frame._debug_get_cache_entry_list(function.__code__)
+        )
+        if num_entries > 1:
+            self._warned_recompiles.add(key)
+            warnings.warn(
+                f"compiled optimizer region {key[0]!r} recompiled "
+                f"({num_entries} programs): its tensor arguments changed "
+                "shape, dtype, stride or device between calls",
+                stacklevel=3,
+            )
+
+def _with_own_code(function: Callable[..., Any]) -> Callable[..., Any]:
+    """``function`` with a copy of its code object.
+
+    Dynamo keeps compiled programs per code object, so every signature built
+    from the same nested function would share one cache, its recompile limit
+    and a guard walk across all of them on each call. With a copy each
+    signature has one cache entry, so no recompile limit needs raising.
+    """
+    return types.FunctionType(
+        function.__code__.replace(),
+        function.__globals__,
+        function.__name__,
+        function.__defaults__,
+        function.__closure__,
+    )
+
 
 def _local_items(plan: _BucketPlan[_ItemT]) -> Sequence[_ItemT]:
     return plan.items if isinstance(plan, _LocalBucketPlan) else plan.unredistributed_items
+
+
+def _chunks(num_items: int, max_items: int) -> list[tuple[int, int]]:
+    return [
+        (start, min(start + max_items, num_items))
+        for start in range(0, num_items, max_items)
+    ]
+
+
+def _received_numel(schedule: _PackedAllToAllSchedule) -> int:
+    """Elements of the flat buffer ``_all_to_all`` returns for ``schedule``."""
+    if not schedule.has_remote_transfers:
+        return schedule.input_buffer_numel
+    return schedule.output_buffer_numel
+
+
+# A compiled program call's key: the region kind, everything the program
+# bakes in, and its argument metadata.
+_RegionKey: TypeAlias = tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class _BucketRegions:
+    """A bucket's compiled program calls, in order, by region key.
+
+    Kernel work runs in chunks of at most ``max_items_per_region`` items whose
+    keys hold no buffer offsets, so chunks with equal item layouts share one
+    program across chunks and buckets; the pack / unpack programs hold the
+    bucket's exchange layouts and only slice and concatenate.
+    """
+
+    local: list[tuple[_RegionKey, Sequence[Any]]]
+    prepare: list[tuple[_RegionKey, Sequence[Any]]]
+    pack_to_compute: _RegionKey | None
+    unpack_compute: _RegionKey | None
+    compute: list[tuple[_RegionKey, tuple[int, int]]]
+    pack_to_storage: _RegionKey | None
+    unpack_storage: _RegionKey | None
+    finalize: list[tuple[_RegionKey, Sequence[Any], tuple[int, int]]]
+
+    def all(self) -> list[_RegionKey]:
+        keys = [key for key, _ in self.local]
+        keys += [key for key, _ in self.prepare]
+        keys += [
+            key
+            for key in (self.pack_to_compute, self.unpack_compute)
+            if key is not None
+        ]
+        keys += [key for key, _ in self.compute]
+        keys += [
+            key
+            for key in (self.pack_to_storage, self.unpack_storage)
+            if key is not None
+        ]
+        keys += [key for key, _, _ in self.finalize]
+        return keys
+
+
+def _bucket_regions(
+    kernels: _RegionKernels[_ItemT], plan: _BucketPlan[_ItemT], max_items: int
+) -> _BucketRegions:
+    local_items = list(_local_items(plan))
+    local = []
+    for start, stop in _chunks(len(local_items), max_items):
+        items = local_items[start:stop]
+        key = (
+            "local",
+            kernels.prepare_spec(items),
+            kernels.compute_spec(items),
+            kernels.finalize_spec(items),
+        )
+        local.append((key, items))
+    if not isinstance(plan, _RedistributionBucketPlan):
+        return _BucketRegions(local, [], None, None, [], None, None, [])
+
+    items_all = list(plan.redistributed_items)
+    participant = plan.group.local_participant
+    to_compute = plan.storage_to_compute_schedule
+    to_storage = plan.compute_to_storage_schedule
+    compute_dtype, dtype, device = plan.compute_dtype, plan.dtype, plan.device
+    storage_shapes = [
+        tuple(rp.storage_partition(participant).tensor_shape)
+        for rp in plan.redistribution_plans
+    ]
+    compute_shapes = [
+        tuple(rp.compute_partition(participant).tensor_shape)
+        for rp in plan.redistribution_plans
+    ]
+    owned = [index for index, shape in enumerate(compute_shapes) if math.prod(shape)]
+    owned_shapes = [compute_shapes[index] for index in owned]
+
+    prepare = [
+        (
+            ("prepare", kernels.prepare_spec(items_all[start:stop]), compute_dtype),
+            items_all[start:stop],
+        )
+        for start, stop in _chunks(len(items_all), max_items)
+    ]
+
+    def pack_key(schedule, source_indices, shapes):
+        position = {index: i for i, index in enumerate(source_indices)}
+        spans, numel = _pack_layout(schedule)
+        layout = (
+            tuple((offset, position[index], region) for offset, index, region in spans),
+            numel,
+        )
+        return ("pack", layout, compute_dtype, device, tuple(shapes))
+
+    def unpack_key(schedule, indices, shapes, out_dtype):
+        layout = tuple(
+            (_unpack_layout(schedule.output_spans_by_parameter[index]), shapes[i])
+            for i, index in enumerate(indices)
+        )
+        return ("unpack", layout, compute_dtype, out_dtype, _received_numel(schedule))
+
+    compute = [
+        (
+            (
+                "compute",
+                kernels.compute_spec([items_all[index] for index in owned[start:stop]]),
+                tuple(owned_shapes[start:stop]),
+                compute_dtype,
+                device,
+            ),
+            (start, stop),
+        )
+        for start, stop in _chunks(len(owned), max_items)
+    ]
+
+    finalize = [
+        (
+            (
+                "finalize",
+                kernels.finalize_spec(items_all[start:stop]),
+                tuple(storage_shapes[start:stop]),
+                dtype,
+            ),
+            items_all[start:stop],
+            (start, stop),
+        )
+        for start, stop in _chunks(len(items_all), max_items)
+    ]
+
+    return _BucketRegions(
+        local=local,
+        prepare=prepare,
+        pack_to_compute=pack_key(to_compute, range(len(items_all)), storage_shapes),
+        unpack_compute=unpack_key(to_compute, owned, owned_shapes, compute_dtype),
+        compute=compute,
+        pack_to_storage=pack_key(to_storage, owned, owned_shapes),
+        unpack_storage=unpack_key(
+            to_storage, range(len(items_all)), storage_shapes, dtype
+        ),
+        finalize=finalize,
+    )
+
+
+def _region_function(kernels: _RegionKernels[_ItemT], key: Any) -> Callable[..., Any]:
+    """The program for a region key; it reads nothing but the key and its
+    arguments."""
+    kind = key[0]
+    if kind == "local":
+        _, prepare_spec, compute_spec, finalize_spec = key
+
+        def local_region(prepare_inputs: Any, finalize_inputs: Any) -> None:
+            prepared = list(kernels.prepare(prepare_spec, prepare_inputs))
+            kernels.compute(compute_spec, prepared)
+            kernels.finalize(finalize_spec, finalize_inputs, prepared)
+
+        return local_region
+    if kind == "prepare":
+        _, prepare_spec, compute_dtype = key
+
+        def prepare_region(inputs: Any) -> list[Tensor]:
+            return [
+                tensor.to(compute_dtype)
+                for tensor in kernels.prepare(prepare_spec, inputs)
+            ]
+
+        return prepare_region
+    if kind == "pack":
+        _, layout, dtype, device, _ = key
+
+        def pack_region(sources: list[Tensor]) -> Tensor:
+            return _pack_with_layout(layout, sources, dtype, device)
+
+        return pack_region
+    if kind == "unpack":
+        _, layout, compute_dtype, out_dtype, _ = key
+
+        def unpack_region(received: Tensor) -> list[Tensor]:
+            # Fresh tensors: later programs update them in place, and views
+            # of one buffer as arguments would make AOTAutograd merge them.
+            return [
+                _unpack(
+                    received, spans, shape, compute_dtype, tile_with_cat=True
+                )
+                .to(out_dtype)
+                .clone()
+                for spans, shape in layout
+            ]
+
+        return unpack_region
+    if kind == "compute":
+        compute_spec = key[1]
+
+        def compute_region(tensors: list[Tensor]) -> None:
+            kernels.compute(compute_spec, tensors)
+
+        return compute_region
+    assert kind == "finalize"
+    finalize_spec = key[1]
+
+    def finalize_region(updates: list[Tensor], inputs: Any) -> None:
+        kernels.finalize(finalize_spec, inputs, updates)
+
+    return finalize_region
+
+
+_PackLayout: TypeAlias = tuple[tuple[tuple[int, int, _TensorRegion], ...], int]
+
+
+def _pack_layout(schedule: _PackedAllToAllSchedule) -> _PackLayout:
+    """``schedule``'s input spans as ``(buffer offset, source index, region)``
+    in buffer order, and the input buffer size."""
+    spans = sorted(
+        (
+            (span.buffer_offset, index, span.region)
+            for index, parameter_spans in enumerate(schedule.input_spans_by_parameter)
+            for span in parameter_spans
+        ),
+        key=lambda entry: entry[0],
+    )
+    return tuple(spans), schedule.input_buffer_numel
+
+
+def _unpack_layout(spans: Sequence[_PackedSpan]) -> tuple[_PackedSpan, ...]:
+    return tuple(sorted(spans, key=lambda span: span.region.offsets))
 
 
 def _pack(
@@ -174,20 +622,22 @@ def _pack(
     Returns ``[rows, 128]`` when every piece is a multiple of 128 elements,
     else a flat buffer.
     """
-    spans = sorted(
-        (
-            (span.buffer_offset, index, span.region)
-            for index, parameter_spans in enumerate(schedule.input_spans_by_parameter)
-            for span in parameter_spans
-        ),
-        key=lambda entry: entry[0],
-    )
+    return _pack_with_layout(_pack_layout(schedule), sources, dtype, device)
+
+
+def _pack_with_layout(
+    layout: _PackLayout,
+    sources: Sequence[Tensor | None],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> Tensor:
+    spans, input_buffer_numel = layout
     gaps = []
     cursor = 0
     for buffer_offset, _, region in spans:
         gaps.append(buffer_offset - cursor)
         cursor = buffer_offset + region.numel
-    gaps.append(schedule.input_buffer_numel - cursor)
+    gaps.append(input_buffer_numel - cursor)
     # One zeros tensor sliced for every gap: an owner gathering a matrix from
     # every rank can have a gap per piece, and on TPU eager each separate
     # torch.zeros is its own program (launch-bound at ~1024 per bucket).
@@ -215,11 +665,16 @@ def _unpack(
     spans: Sequence[_PackedSpan],
     shape: tuple[int, ...],
     dtype: torch.dtype,
+    *,
+    tile_with_cat: bool = False,
 ) -> Tensor:
     """Build one tensor of ``shape`` from the spans of a flat buffer.
 
     Spans that stack along dim 0 with full trailing extents become one
-    ``cat``; anything else is copied into a fresh tensor.
+    ``cat``; anything else is copied into a fresh tensor. With
+    ``tile_with_cat`` (compiled regions), spans that tile ``shape`` as a grid
+    become nested ``cat``s instead: functionalized region copies rewrite the
+    whole result once per span.
     """
     spans = sorted(spans, key=lambda span: span.region.offsets)
     views = [
@@ -230,12 +685,58 @@ def _unpack(
     ]
     if _stacks_along_dim0([span.region for span in spans], shape):
         return views[0] if len(views) == 1 else torch.cat(views)
+    if tile_with_cat:
+        tiled = _cat_tiles(
+            [(span.region, view) for span, view in zip(spans, views, strict=True)],
+            shape,
+            0,
+        )
+        if tiled is not None:
+            return tiled
     result = torch.empty(shape, dtype=dtype, device=buffer.device)
     _batched_copy_(
         tuple(_tensor_region_view(result, span.region) for span in spans),
         tuple(views),
     )
     return result
+
+
+def _cat_tiles(
+    entries: Sequence[tuple[_TensorRegion, Tensor]],
+    shape: tuple[int, ...],
+    dim: int,
+) -> Tensor | None:
+    """The tensor of ``shape`` (from ``dim`` on) whose blocks are ``entries``
+    (region, view), as nested ``cat``s; None unless the regions tile it as a
+    grid. Every entry has the same offsets and extents in dims before ``dim``."""
+    if len(entries) == 1:
+        region, view = entries[0]
+        if all(
+            offset == 0 and size == full
+            for offset, size, full in zip(
+                region.offsets[dim:], region.shape[dim:], shape[dim:], strict=True
+            )
+        ):
+            return view
+    if dim == len(shape):
+        return None
+    groups: dict[tuple[int, int], list[tuple[_TensorRegion, Tensor]]] = {}
+    for entry in entries:
+        region = entry[0]
+        groups.setdefault((region.offsets[dim], region.shape[dim]), []).append(entry)
+    blocks = []
+    cursor = 0
+    for offset, size in sorted(groups):
+        if offset != cursor:
+            return None
+        block = _cat_tiles(groups[(offset, size)], shape, dim + 1)
+        if block is None:
+            return None
+        blocks.append(block)
+        cursor = offset + size
+    if cursor != shape[dim]:
+        return None
+    return blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=dim)
 
 
 def _stacks_along_dim0(regions: Sequence[_TensorRegion], shape: tuple[int, ...]) -> bool:
