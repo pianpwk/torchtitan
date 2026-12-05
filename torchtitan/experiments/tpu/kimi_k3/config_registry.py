@@ -304,6 +304,60 @@ def _k3_layer_buckets(
   return buckets
 
 
+# Muon matrix families that share one dense bucket across all layers (same
+# matrix shape or same per-head block shape). Parameters not listed get a
+# bucket of their own name (e.g. ``feed_forward.w1`` of layer 0).
+_K3_SHAPE_FAMILIES = {
+    "delta_attention.output_proj": "o_proj",
+    "attention.wo": "o_proj",
+    "moe.shared_experts.w1": "shared_w13",
+    "moe.shared_experts.w3": "shared_w13",
+    "moe.shared_experts.w2": "shared_w2",
+    "moe.routed_down": "latent",
+    "moe.routed_up": "latent",
+    "moe.router.gate": "router",
+    "delta_attention.forget_a": "lora_down",
+    "attention.wq_a": "lora_down",
+    "attention.wkv_a": "lora_down",
+    # Per-head [head_dim, dim] blocks.
+    "delta_attention.q_proj": "head_q",
+    "delta_attention.k_proj": "head_k",
+    "delta_attention.v_proj": "head_v",
+    "delta_attention.output_gate": "head_gate",
+    "attention.gate": "head_gate",
+    # Small per-head blocks.
+    "delta_attention.forget_b": "head_small",
+    "attention.wq_b": "head_small",
+    "attention.wkv_b": "head_small",
+    "feed_forward.w1": "dense_ffn",
+    "feed_forward.w2": "dense_ffn",
+    "feed_forward.w3": "dense_ffn",
+}
+
+
+def _k3_shape_buckets(
+    layer_fqns: list[dict[str, ComputeLayout]],
+) -> list[BucketConfig]:
+  """One dense bucket per matrix family (``_K3_SHAPE_FAMILIES``) across all
+  layers, routed experts excluded.
+
+  A dozen family buckets instead of ~47 layer-pair buckets at 93 layers:
+  fewer, larger all-to-alls, and each bucket's owners balance many
+  same-shape matrices instead of one large and many small ones.
+  """
+  families: dict[str, list[str]] = {}
+  for shardings in layer_fqns:
+    for fqn in shardings:
+      if ".routed_experts." in fqn:
+        continue
+      suffix = fqn.split(".", 2)[2].removesuffix(".weight")
+      families.setdefault(_K3_SHAPE_FAMILIES.get(suffix, suffix), []).append(fqn)
+  return [
+      BucketConfig(name=family, patterns=tuple(fqns))
+      for family, fqns in families.items()
+  ]
+
+
 def _k3_adamw_rest(lr: float) -> ParamGroupConfig:
   """AdamW on the parameters DistMuon does not take (norms, biases, embeddings).
 
@@ -331,10 +385,16 @@ def _k3_dist_muon_optimizer(
   """DistMuon on every K3 matrix (``_k3_muon_layouts``), AdamW on the rest.
   lr 8e-4, weight decay 0.1, AdamW-RMS matched Muon LR.
 
-  Buckets: ``_k3_layer_buckets``.
+  Dense matrices in one bucket per matrix family across all layers
+  (``_k3_shape_buckets``), then the routed experts per layer pair
+  (``_k3_layer_buckets``' routed-expert buckets, contiguous owners).
   """
   layer_fqns = _k3_muon_layouts(model_config)
-  buckets = _k3_layer_buckets(layer_fqns)
+  buckets = _k3_shape_buckets(layer_fqns) + [
+      bucket
+      for bucket in _k3_layer_buckets(layer_fqns)
+      if bucket.name.endswith(".routed-experts")
+  ]
   return OptimizersContainer.Config(
       implementation="for-loop",
       param_groups=[
