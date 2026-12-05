@@ -357,6 +357,8 @@ def _k3_dist_muon_optimizer(
               "bucket_configs": tuple(buckets),
               # Each (source, destination) pair sends only its own bytes.
               "all_to_all": "ragged",
+              # Fresh concatenated buffers, [rows, 128] exchanges.
+              "runtime": "concat",
           }
       },
   )
