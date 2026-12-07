@@ -1,0 +1,245 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Redistribution execution that builds fresh buffers with concatenation.
+
+``_BucketedRedistributionRuntime`` packs into reserved, fixed-capacity
+buffers with one region copy per span. A backend whose buffers are immutable
+turns each such write into a rebuild of the whole buffer. This runtime
+instead builds each all-to-all input, compute tensor and storage update as
+one fresh tensor with ``torch.cat``, and runs the buckets one after another
+on the caller stream.
+
+Every exchange is a ragged all-to-all with static offsets on ``[rows, 128]``
+buffers (``_RaggedAllToAll``): a ``[rows, 128]`` view is a bitcast of the
+packed bytes in TPU's 2-D tiling, so the collective needs no relayout.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from typing import Generic
+
+import torch
+from torch import Tensor
+
+from ._optimizer_reshard_ragged import _RaggedAllToAll, _ROW_WIDTH
+from ._optimizer_reshard_runtime import _batched_copy_, _tensor_region_view
+from ._optimizer_reshard_schedule import (
+    _BucketPlan,
+    _ItemT,
+    _LocalBucketPlan,
+    _PackedAllToAllSchedule,
+    _PackedSpan,
+    _RedistributionBucketPlan,
+    _TensorRegion,
+)
+
+
+__all__: list[str] = []
+
+
+class _ConcatRedistributionRuntime(Generic[_ItemT]):
+    """Execute bucket plans with fresh, concatenated buffers.
+
+    Same interface and callback contract as ``_BucketedRedistributionRuntime``;
+    ``reserve_buffers`` and ``release_buffers`` have nothing to do. Every
+    bucket runs storage-to-compute, compute and compute-to-storage before the
+    next one starts.
+
+    Plans must be built with ``RAGGED_ALIGNMENT``: every exchange is the
+    schedule's ragged all-to-all (``_RaggedAllToAll``).
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self._device = device
+        self._all_to_all = _RaggedAllToAll()
+
+    def reserve_buffers(
+        self,
+        plans: Sequence[_BucketPlan[_ItemT]],
+        *,
+        local_tensor_spec: Callable[
+            [_ItemT], tuple[torch.Size, torch.dtype, torch.device]
+        ],
+    ) -> None:
+        pass
+
+    def release_buffers(self) -> None:
+        pass
+
+    def run(
+        self,
+        plans: Sequence[_BucketPlan[_ItemT]],
+        *,
+        local_tensor_spec: Callable[
+            [_ItemT], tuple[torch.Size, torch.dtype, torch.device]
+        ],
+        prepare: Callable[[_ItemT, Tensor], None],
+        compute: Callable[[_ItemT, Tensor], None],
+        finalize: Callable[[_ItemT, Tensor], None],
+    ) -> None:
+        for plan in plans:
+            for item in _local_items(plan):
+                shape, dtype, device = local_tensor_spec(item)
+                prepared = torch.empty(shape, dtype=dtype, device=device)
+                prepare(item, prepared)
+                compute(item, prepared)
+                finalize(item, prepared)
+            if isinstance(plan, _RedistributionBucketPlan):
+                self._run_redistributed(plan, prepare, compute, finalize)
+
+    def _run_redistributed(
+        self,
+        plan: _RedistributionBucketPlan[_ItemT],
+        prepare: Callable[[_ItemT, Tensor], None],
+        compute: Callable[[_ItemT, Tensor], None],
+        finalize: Callable[[_ItemT, Tensor], None],
+    ) -> None:
+        participant = plan.group.local_participant
+        to_compute = plan.storage_to_compute_schedule
+        to_storage = plan.compute_to_storage_schedule
+        items = plan.redistributed_items
+        redistribution_plans = plan.redistribution_plans
+
+        # Storage to compute.
+        prepared_by_item = []
+        for item, redistribution_plan in zip(items, redistribution_plans, strict=True):
+            prepared = torch.empty(
+                redistribution_plan.storage_partition(participant).tensor_shape,
+                dtype=plan.dtype,
+                device=plan.device,
+            )
+            prepare(item, prepared)
+            prepared_by_item.append(prepared.to(plan.compute_dtype))
+        received = self._all_to_all(
+            to_compute,
+            _pack(to_compute, prepared_by_item, plan.compute_dtype, plan.device),
+        )
+        del prepared_by_item
+
+        # Compute.
+        computed_by_item: list[Tensor | None] = []
+        for index, (item, redistribution_plan) in enumerate(
+            zip(items, redistribution_plans, strict=True)
+        ):
+            shape = redistribution_plan.compute_partition(participant).tensor_shape
+            if not math.prod(shape):
+                computed_by_item.append(None)
+                continue
+            compute_tensor = _unpack(
+                received,
+                to_compute.output_spans_by_parameter[index],
+                shape,
+                plan.compute_dtype,
+            )
+            compute(item, compute_tensor)
+            computed_by_item.append(compute_tensor)
+        del received
+
+        # Compute to storage.
+        returned = self._all_to_all(
+            to_storage,
+            _pack(to_storage, computed_by_item, plan.compute_dtype, plan.device),
+        )
+        del computed_by_item
+        for index, (item, redistribution_plan) in enumerate(
+            zip(items, redistribution_plans, strict=True)
+        ):
+            update = _unpack(
+                returned,
+                to_storage.output_spans_by_parameter[index],
+                redistribution_plan.storage_partition(participant).tensor_shape,
+                plan.compute_dtype,
+            )
+            finalize(item, update.to(plan.dtype))
+
+
+def _local_items(plan: _BucketPlan[_ItemT]) -> Sequence[_ItemT]:
+    return plan.items if isinstance(plan, _LocalBucketPlan) else plan.unredistributed_items
+
+
+def _pack(
+    schedule: _PackedAllToAllSchedule,
+    sources: Sequence[Tensor | None],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> Tensor:
+    """Concatenate every input span, and zeros for the gaps, in buffer order.
+
+    Returns ``[rows, 128]`` when every piece is a multiple of 128 elements,
+    else a flat buffer.
+    """
+    spans = sorted(
+        (
+            (span.buffer_offset, index, span.region)
+            for index, parameter_spans in enumerate(schedule.input_spans_by_parameter)
+            for span in parameter_spans
+        ),
+        key=lambda entry: entry[0],
+    )
+    pieces = []
+    cursor = 0
+    for buffer_offset, index, region in spans:
+        if buffer_offset > cursor:
+            pieces.append(torch.zeros(buffer_offset - cursor, dtype=dtype, device=device))
+        source = sources[index]
+        assert source is not None
+        pieces.append(_tensor_region_view(source, region).reshape(-1))
+        cursor = buffer_offset + region.numel
+    if schedule.input_buffer_numel > cursor:
+        pieces.append(
+            torch.zeros(schedule.input_buffer_numel - cursor, dtype=dtype, device=device)
+        )
+    if not pieces:
+        return torch.empty(0, dtype=dtype, device=device)
+    if all(piece.numel() % _ROW_WIDTH == 0 for piece in pieces):
+        # Concatenate along the tiled row dim, so a [rows, 128] all-to-all
+        # input needs no relayout.
+        return torch.cat([piece.view(-1, _ROW_WIDTH) for piece in pieces])
+    return torch.cat(pieces)
+
+
+def _unpack(
+    buffer: Tensor,
+    spans: Sequence[_PackedSpan],
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+) -> Tensor:
+    """Build one tensor of ``shape`` from the spans of a flat buffer.
+
+    Spans that stack along dim 0 with full trailing extents become one
+    ``cat``; anything else is copied into a fresh tensor.
+    """
+    spans = sorted(spans, key=lambda span: span.region.offsets)
+    views = [
+        buffer[span.buffer_offset : span.buffer_offset + span.numel].view(
+            span.region.shape
+        )
+        for span in spans
+    ]
+    if _stacks_along_dim0([span.region for span in spans], shape):
+        return views[0] if len(views) == 1 else torch.cat(views)
+    result = torch.empty(shape, dtype=dtype, device=buffer.device)
+    _batched_copy_(
+        tuple(_tensor_region_view(result, span.region) for span in spans),
+        tuple(views),
+    )
+    return result
+
+
+def _stacks_along_dim0(regions: Sequence[_TensorRegion], shape: tuple[int, ...]) -> bool:
+    if not regions or not shape:
+        return False
+    row = 0
+    for region in regions:
+        if region.offsets[0] != row or any(region.offsets[1:]):
+            return False
+        if tuple(region.shape[1:]) != tuple(shape[1:]):
+            return False
+        row += region.shape[0]
+    return row == shape[0]
