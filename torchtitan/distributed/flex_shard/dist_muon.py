@@ -138,6 +138,11 @@ def _initialize_dist_muon(
     compute_sharding_by_fqn: Mapping[str, ComputeLayout],
     bucket_configs: Sequence[BucketConfig],
     transport_meshes: Sequence[DeviceMesh],
+    compile_regions: bool,
+    compile_backend: str | None,
+    max_items_per_region: int,
+    max_compiled_spans: int | None,
+    compile_newton_schulz: bool,
 ) -> None:
     """Initialize FlexShard for one newly constructed DistMuon.
 
@@ -176,7 +181,14 @@ def _initialize_dist_muon(
     if optimizer._runtime == "concat":
         optimizer._redistribution_runtime = _ConcatRedistributionRuntime[
             _ParameterComputeLayout
-        ](tensor_device)
+        ](
+            tensor_device,
+            compile_regions=compile_regions,
+            compile_backend=compile_backend,
+            max_items_per_region=max_items_per_region,
+            max_compiled_spans=max_compiled_spans,
+            compile_newton_schulz=compile_newton_schulz,
+        )
     else:
         optimizer._redistribution_runtime = _BucketedRedistributionRuntime[
             _ParameterComputeLayout
@@ -238,6 +250,14 @@ class DistMuon(Optimizer):
     need no equal-split constraint. ``"default"`` (flat-buffer runtime only)
     keeps uneven ``all_to_all_single`` splits, padded to equal splits on TPU
     process groups.
+    ``compile_regions`` (``runtime="concat"`` only) runs each bucket's work
+    between its exchanges as compiled programs (``torch.compile`` with
+    ``compile_backend``; ``None`` picks ``"tpu"`` on TPU) instead of eager
+    ops; see ``_ConcatRedistributionRuntime`` and ``_DistMuonRegionKernels``.
+    Kernel work runs in programs of at most ``max_items_per_region``
+    parameters, shared across chunks and buckets with equal layouts.
+    ``max_compiled_spans`` and ``compile_newton_schulz=False`` run some of
+    them eagerly (see ``_ConcatRedistributionRuntime``).
     """
 
     _specs: tuple[_BucketSpec, ...]
@@ -269,6 +289,11 @@ class DistMuon(Optimizer):
         ns_device: Literal["accelerator"] | None = None,
         all_to_all: Literal["default", "ragged"] = "default",
         runtime: Literal["default", "concat"] = "default",
+        compile_regions: bool = False,
+        compile_backend: str | None = None,
+        max_items_per_region: int = 8,
+        max_compiled_spans: int | None = None,
+        compile_newton_schulz: bool = True,
     ) -> None:
         if all_to_all not in ("default", "ragged"):
             raise ValueError(
@@ -278,6 +303,10 @@ class DistMuon(Optimizer):
             raise ValueError(f"runtime must be 'default' or 'concat', got {runtime!r}")
         if (runtime == "concat") != (all_to_all == "ragged"):
             raise ValueError("runtime='concat' requires all_to_all='ragged' and vice versa")
+        if compile_regions and (runtime != "concat" or ns_device is not None):
+            raise ValueError(
+                "compile_regions requires runtime='concat' and ns_device=None"
+            )
         self._all_to_all = all_to_all
         self._runtime = runtime
         self._ns_device = self._resolve_ns_device(ns_device)
@@ -301,6 +330,14 @@ class DistMuon(Optimizer):
             compute_sharding_by_fqn=compute_sharding_by_fqn,
             bucket_configs=bucket_configs,
             transport_meshes=transport_meshes,
+            compile_regions=compile_regions,
+            compile_backend=compile_backend,
+            max_items_per_region=max_items_per_region,
+            max_compiled_spans=max_compiled_spans,
+            compile_newton_schulz=compile_newton_schulz,
+        )
+        self._region_kernels = (
+            _DistMuonRegionKernels(self) if compile_regions else None
         )
 
     @staticmethod
@@ -339,6 +376,11 @@ class DistMuon(Optimizer):
             prepare=self._prepare_local,
             compute=self._compute_update,
             finalize=self._apply_update,
+            **(
+                {"region_kernels": self._region_kernels}
+                if self._region_kernels is not None
+                else {}
+            ),
         )
         self._redistribution_runtime.release_buffers()
         return loss
@@ -766,6 +808,229 @@ class DistMuon(Optimizer):
         return tensor.shape, tensor.dtype, tensor.device
 
 
+class _DistMuonRegionKernels:
+    """DistMuon's bucket phases as ``_RegionKernels`` for compiled regions.
+
+    The same per-parameter arithmetic as the eager callbacks. The
+    learning-rate dependent scalars arrive as one float32 tensor per step, so
+    a learning rate schedule does not recompile: ``[1 - lr * weight_decay,
+    -adjusted_lr for each distinct lr reference shape]``, each rounded once
+    from the same double as the eager Python scalar. The parameter update is
+    ``addcmul_(direction, -adjusted_lr)``, which rounds like the eager
+    ``add_(direction, alpha=-adjusted_lr)`` for float32 parameters on CPU
+    (both fused multiply-add) and on TPU (both a multiply then an add).
+
+    Specs hold only values, never parameters or tensors, so buckets with the
+    same layouts (e.g. the same matrices of different layers) share programs.
+    """
+
+    def __init__(self, optimizer: DistMuon) -> None:
+        self._optimizer = optimizer
+        self._lr_index_by_shape = {
+            shape: 1 + index
+            for index, shape in enumerate(
+                sorted(
+                    {
+                        tuple(compute_layout.lr_reference_shape)
+                        for compute_layout in optimizer._parameter_compute_layouts
+                    }
+                )
+            )
+        }
+        self._device = optimizer._redistribution_runtime._device
+        self._scalars_key: tuple[float, float, str | None] | None = None
+        self._scalars: Tensor | None = None
+
+    def _step_scalars(self) -> Tensor:
+        (group,) = self._optimizer.param_groups
+        lr, weight_decay, adjust_lr_fn = (
+            group["lr"],
+            group["weight_decay"],
+            group["adjust_lr_fn"],
+        )
+        key = (lr, weight_decay, adjust_lr_fn)
+        if key != self._scalars_key or self._scalars is None:
+            values = [1 - lr * weight_decay] + [
+                -_adjust_muon_learning_rate(lr, adjust_lr_fn, shape)
+                for shape in self._lr_index_by_shape
+            ]
+            self._scalars = torch.tensor(
+                values, dtype=torch.float32, device=self._device
+            )
+            self._scalars_key = key
+        return self._scalars
+
+    @staticmethod
+    def _local_param(compute_layout: _ParameterComputeLayout) -> Tensor:
+        local_param = compute_layout.param.to_local()
+        if compute_layout.storage_is_compute_ready:
+            local_param = local_param.detach()
+        return local_param
+
+    def _row_scales(
+        self, compute_layouts: Sequence[_ParameterComputeLayout]
+    ) -> list[Tensor]:
+        row_scale_by_fqn = self._optimizer._direction_row_scale_by_fqn
+        return [
+            row_scale_by_fqn[compute_layout.fqn]
+            for compute_layout in compute_layouts
+            if compute_layout.fqn in row_scale_by_fqn
+        ]
+
+    def _local_param_metadata(
+        self, compute_layouts: Sequence[_ParameterComputeLayout]
+    ) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
+        # Gradients and momentum buffers have the local parameter's layout.
+        return tuple(
+            (tuple(param.shape), param.dtype)
+            for param in map(self._local_param, compute_layouts)
+        )
+
+    # Eager inputs.
+
+    def prepare_inputs(
+        self, compute_layouts: Sequence[_ParameterComputeLayout]
+    ) -> tuple[list[Tensor], list[Tensor]]:
+        grads, momenta = [], []
+        for compute_layout in compute_layouts:
+            grad, momentum, momentum_state, _group = (
+                self._optimizer._local_gradient_and_momentum(compute_layout)
+            )
+            grads.append(grad)
+            momenta.append(momentum)
+            # The compiled prepare region updates the momentum in place.
+            torch.autograd.graph.increment_version(momentum_state)
+        return grads, momenta
+
+    def finalize_inputs(
+        self, compute_layouts: Sequence[_ParameterComputeLayout]
+    ) -> tuple[list[Tensor], list[Tensor], Tensor]:
+        params = [
+            self._local_param(compute_layout) for compute_layout in compute_layouts
+        ]
+        for compute_layout in compute_layouts:
+            # The compiled finalize region updates the parameter in place.
+            torch.autograd.graph.increment_version(compute_layout.param)
+        return params, self._row_scales(compute_layouts), self._step_scalars()
+
+    # Specs.
+
+    def prepare_spec(
+        self, compute_layouts: Sequence[_ParameterComputeLayout]
+    ) -> tuple[Any, ...]:
+        (group,) = self._optimizer.param_groups
+        return (
+            group["momentum"],
+            group["nesterov"],
+            self._local_param_metadata(compute_layouts),
+        )
+
+    def compute_spec(
+        self, compute_layouts: Sequence[_ParameterComputeLayout]
+    ) -> tuple[Any, ...]:
+        optimizer = self._optimizer
+        (group,) = optimizer.param_groups
+        return (
+            (
+                group["adjust_lr_fn"],
+                group["ns_coefficients"],
+                group["ns_steps"],
+                group["eps"],
+            ),
+            tuple(
+                tuple(optimizer._matrix_views_by_fqn[compute_layout.fqn])
+                for compute_layout in compute_layouts
+            ),
+            tuple(
+                tuple(compute_layout.lr_reference_shape)
+                if compute_layout.storage_is_compute_ready
+                else None
+                for compute_layout in compute_layouts
+            ),
+        )
+
+    def finalize_spec(
+        self, compute_layouts: Sequence[_ParameterComputeLayout]
+    ) -> tuple[Any, ...]:
+        row_scale_by_fqn = self._optimizer._direction_row_scale_by_fqn
+        row_scale_indices: list[int | None] = []
+        num_row_scales = 0
+        for compute_layout in compute_layouts:
+            if compute_layout.fqn in row_scale_by_fqn:
+                row_scale_indices.append(num_row_scales)
+                num_row_scales += 1
+            else:
+                row_scale_indices.append(None)
+        return (
+            tuple(row_scale_indices),
+            tuple(
+                self._lr_index_by_shape[tuple(compute_layout.lr_reference_shape)]
+                for compute_layout in compute_layouts
+            ),
+            self._local_param_metadata(compute_layouts),
+            tuple(
+                (tuple(row_scale.shape), row_scale.dtype)
+                for row_scale in self._row_scales(compute_layouts)
+            ),
+        )
+
+    # Traced bodies: read only the spec and the arguments.
+
+    @staticmethod
+    def prepare(
+        spec: tuple[Any, ...], inputs: tuple[list[Tensor], list[Tensor]]
+    ) -> list[Tensor]:
+        momentum, nesterov, _metadata = spec
+        grads, momenta = inputs
+        return [
+            _prepare_muon_input(
+                grad,
+                momentum_buffer,
+                momentum=momentum,
+                nesterov=nesterov,
+                out=torch.empty_like(momentum_buffer),
+            )
+            for grad, momentum_buffer in zip(grads, momenta, strict=True)
+        ]
+
+    @staticmethod
+    def compute(spec: tuple[Any, ...], tensors: Sequence[Tensor]) -> None:
+        options, matrix_views, lr_reference_shapes = spec
+        adjust_lr_fn, ns_coefficients, ns_steps, eps = options
+        for tensor, views, lr_reference_shape in zip(
+            tensors, matrix_views, lr_reference_shapes, strict=True
+        ):
+            if tensor.numel():
+                _compute_muon_direction(
+                    tensor,
+                    matrix_views=views,
+                    lr_reference_shape=lr_reference_shape,
+                    adjust_lr_fn=adjust_lr_fn,
+                    ns_coefficients=ns_coefficients,
+                    ns_steps=ns_steps,
+                    eps=eps,
+                )
+
+    @staticmethod
+    def finalize(
+        spec: tuple[Any, ...],
+        inputs: tuple[list[Tensor], list[Tensor], Tensor],
+        updates: Sequence[Tensor],
+    ) -> None:
+        row_scale_indices, lr_indices, _metadata, _row_scale_metadata = spec
+        params, row_scales, scalars = inputs
+        for param, update, row_scale_index, lr_index in zip(
+            params, updates, row_scale_indices, lr_indices, strict=True
+        ):
+            direction = (
+                update
+                if row_scale_index is None
+                else update * row_scales[row_scale_index]
+            )
+            param.mul_(scalars[0])
+            param.addcmul_(direction, scalars[lr_index])
+
+
 @dataclass(frozen=True, slots=True)
 class _MatrixBatchView:
     """A strided view into a contiguous compute tensor.
@@ -791,10 +1056,49 @@ class _MatrixBatchView:
             raise RuntimeError(
                 "compute tensor shape is inconsistent with its matrix view"
             )
+        if torch.compiler.is_compiling():
+            return self._view_without_as_strided(compute_tensor)
         return compute_tensor.as_strided(
             self.shape,
             self.strides,
             storage_offset=compute_tensor.storage_offset() + self.offset,
+        )
+
+    def _view_without_as_strided(self, compute_tensor: Tensor) -> Tensor:
+        """The same view from slicing and ``unfold``, for compiled regions:
+        Dynamo cannot trace ``storage_offset()``, and functionalizing writes
+        through ``as_strided`` scatters into the whole buffer."""
+        flat = compute_tensor.view(-1)
+        numel = self.shape.numel()
+        contiguous_strides = tuple(
+            math.prod(self.shape[dim + 1 :]) for dim in range(len(self.shape))
+        )
+        if numel == 0 or tuple(self.strides) == contiguous_strides:
+            return flat[self.offset : self.offset + numel].view(self.shape)
+        # Rows of matrices interleaved with other matrices' rows:
+        # (num_matrices, rows, columns) with strides (stride, columns, 1).
+        num_matrices, rows, columns = self.shape
+        matrix_stride = self.strides[0]
+        assert tuple(self.strides[1:]) == (columns, 1)
+        matrix_numel = rows * columns
+        first_row, column_offset = divmod(self.offset, matrix_stride)
+        end = (first_row + num_matrices) * matrix_stride
+        if column_offset + matrix_numel <= matrix_stride and end <= flat.numel():
+            # Reshape-and-slice keeps writes through the view as slice
+            # updates; ``unfold`` writes functionalize to ``unfold_backward``,
+            # which decomposes into an index scatter-add over every element.
+            return (
+                flat[first_row * matrix_stride : end]
+                .view(num_matrices, matrix_stride)[
+                    :, column_offset : column_offset + matrix_numel
+                ]
+                .view(self.shape)
+            )
+        span = (num_matrices - 1) * matrix_stride + matrix_numel
+        return (
+            flat[self.offset : self.offset + span]
+            .unfold(0, rows * columns, matrix_stride)
+            .view(self.shape)
         )
 
 

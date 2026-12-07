@@ -419,6 +419,13 @@ def _k3_dist_muon_optimizer(
               "all_to_all": "ragged",
               # Fresh concatenated buffers, [rows, 128] exchanges.
               "runtime": "concat",
+              # Each bucket's work between its exchanges as compiled programs.
+              "compile_regions": True,
+              # At 1024 ranks some regions take tens of minutes to compile:
+              # whole-matrix owners' pack / unpack (a span per rank) and some
+              # Newton-Schulz regions. Those run eagerly.
+              "max_compiled_spans": 512,
+              "compile_newton_schulz": False,
           }
       },
   )
