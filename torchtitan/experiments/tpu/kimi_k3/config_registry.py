@@ -1,6 +1,7 @@
 """TPU recipes for Kimi K3 (text only) on the TPU GraphTrainer."""
 
 import dataclasses
+import os
 
 import torch
 from torch.distributed.tensor import Shard
@@ -8,7 +9,11 @@ from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
-from torchtitan.components.optimizer.optimizer import default_adamw
+from torchtitan.components.optimizer.optimizer import (
+    default_adamw,
+    OptimizersContainer,
+    ParamGroupConfig,
+)
 from torchtitan.components.validate import Validator
 from torchtitan.config.configs import ParallelismConfig, TrainingConfig
 from torchtitan.config.override import derive
@@ -32,6 +37,7 @@ from torchtitan.experiments.tpu.graph_trainer.kimi_k3 import (
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
 )
+from torchtitan.experiments.tpu.kimi_k3 import _quantile_balanced
 from torchtitan.experiments.tpu.kimi_k3 import model_registry
 from torchtitan.experiments.tpu.kimi_k3.attention_residual import (
     use_tpu_attention_residual,
@@ -334,3 +340,91 @@ def _k3_dist_muon_layouts_and_buckets(
         )
     )
   return layouts, tuple(buckets)
+
+
+def _k3_adamw_rest(lr: float) -> ParamGroupConfig:
+  """AdamW on the parameters DistMuon does not take (norms, biases, embeddings).
+
+  DistMuon needs ``implementation="for-loop"``, which would also give this
+  group the per-parameter AdamW: ~8 eager programs for each of ~1,200
+  parameters at full93, host-dispatch bound on TPU. The group asks for the
+  foreach implementation itself.
+  """
+  return ParamGroupConfig(
+      pattern=r".*",
+      optimizer_name="AdamW",
+      optimizer_kwargs={
+          "lr": lr,
+          "betas": (0.9, 0.95),
+          "eps": 1e-8,
+          "weight_decay": 0.1,
+          "foreach": True,
+      },
+  )
+
+
+def _k3_dist_muon_optimizer(
+    model_config, *, lr: float = 8e-4
+) -> OptimizersContainer.Config:
+  """DistMuon on every K3 matrix, AdamW on the rest. lr 8e-4, weight decay
+  0.1, AdamW-RMS matched Muon LR. Layouts and buckets from
+  ``_k3_dist_muon_layouts_and_buckets``.
+  """
+  layouts, buckets = _k3_dist_muon_layouts_and_buckets(model_config)
+  return OptimizersContainer.Config(
+      implementation="for-loop",
+      param_groups=[
+          ParamGroupConfig(
+              pattern=_K3_MUON_PATTERN,
+              optimizer_name="DistMuon",
+              optimizer_kwargs={
+                  "lr": lr,
+                  "weight_decay": 0.1,
+                  "adjust_lr_fn": "match_rms_adamw",
+              },
+          ),
+          _k3_adamw_rest(lr),
+      ],
+      optimizer_factory_kwargs_by_name={
+          "DistMuon": {
+              "compute_sharding_by_fqn": layouts,
+              "bucket_configs": buckets,
+              # Each (source, destination) pair sends only its own bytes.
+              "all_to_all": "ragged",
+              # Fresh concatenated buffers, [rows, 128] exchanges.
+              "runtime": "concat",
+          }
+      },
+  )
+
+
+def graph_trainer_kimi_k3_dist_muon_routed() -> TpuGraphTrainer.Config:
+  """``graph_trainer_kimi_k3_full93_e896`` (full depth, 8x8x8: FSDP 1024, 56
+  experts per core on EP16) with DistMuon on every matrix
+  (``_k3_dist_muon_optimizer``) and AdamW on the rest, in place of the
+  recipe's bf16-moment AdamW, and learned routing: a training recipe rather
+  than a throughput one.
+
+  Every LatentMoE layer keeps the flavor's quantile-balanced sigmoid router,
+  whose expert bias the K3 model spec updates before each optimizer step
+  (``register_moe_quantile_balancing_hook`` hangs off the optimizer
+  container, so it runs the same under DistMuon as under AdamW). Routing is
+  not forced. Ring-of-Experts keeps a capacity factor, from the environment
+  variable ``K3_EP_CF`` (default 1.25; ``none`` is drop-free); the trainer
+  logs dropped routes per step whenever the capacity is bounded.
+  """
+  cfg = graph_trainer_kimi_k3_full93_e896()
+  # full93 swaps in the plain router for forced routing; restore the
+  # flavor's quantile-balanced one.
+  cfg.model_spec.model = _quantile_balanced(cfg.model_spec.model)
+  cf = os.environ.get("K3_EP_CF", "1.25")
+  cf = None if cf == "none" else float(cf)
+  cfg.override.imports = [
+      (imp[0], {**imp[1], "ep_capacity_factor": cf})
+      if isinstance(imp, tuple) and imp[0].endswith(".tpu_latent_moe")
+      else imp
+      for imp in cfg.override.imports
+  ]
+  cfg.debug.moe_force_load_balance = False
+  cfg.optimizer = _k3_dist_muon_optimizer(cfg.model_spec.model)
+  return cfg
