@@ -22,6 +22,8 @@ from torch.distributed.tensor._utils import _compute_local_shape_and_global_offs
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.optim import Optimizer
 
+from ._optimizer_reshard_concat_runtime import _ConcatRedistributionRuntime
+from ._optimizer_reshard_ragged import RAGGED_ALIGNMENT
 from ._optimizer_reshard_runtime import _BucketedRedistributionRuntime
 
 from ._optimizer_reshard_schedule import (
@@ -170,9 +172,14 @@ def _initialize_dist_muon(
     )
     optimizer._initialize_plan(compute_layouts)
     optimizer._validate_plan_across_ranks()
-    optimizer._redistribution_runtime = _BucketedRedistributionRuntime[
-        _ParameterComputeLayout
-    ](tensor_device)
+    if optimizer._runtime == "concat":
+        optimizer._redistribution_runtime = _ConcatRedistributionRuntime[
+            _ParameterComputeLayout
+        ](tensor_device)
+    else:
+        optimizer._redistribution_runtime = _BucketedRedistributionRuntime[
+            _ParameterComputeLayout
+        ](tensor_device)
     optimizer._redistribution_runtime.reserve_buffers(
         optimizer._bucket_plans,
         local_tensor_spec=optimizer._local_tensor_spec,
@@ -218,13 +225,29 @@ class DistMuon(Optimizer):
     back.
     Momentum, parameters, gradients and redistribution buffers stay where they
     are, so this only changes anything when the parameters live on the host.
+
+    ``runtime="concat"`` executes the bucket plans with
+    ``_ConcatRedistributionRuntime`` instead of the flat-buffer runtime: each
+    exchange input, compute tensor and storage update is one fresh
+    ``torch.cat`` of views of its pieces, exchanged as ``[rows, 128]``, and
+    buckets run one at a time on the caller stream with no reserved storage.
+    It requires ``all_to_all="ragged"``, which plans every exchange as a
+    ragged all-to-all with static offsets: each (source, destination) pair
+    sends only its payload, rounded up to whole ``(8, 128)`` tiles.
+    ``"default"`` (flat-buffer runtime only) keeps upstream's uneven
+    ``all_to_all_single`` splits.
     """
 
     _specs: tuple[_BucketSpec, ...]
     _matrix_views_by_fqn: dict[str, tuple[_MatrixBatchView, ...]]
     _direction_row_scale_by_fqn: dict[str, Tensor]
-    _redistribution_runtime: _BucketedRedistributionRuntime[_ParameterComputeLayout]
+    _redistribution_runtime: (
+        _BucketedRedistributionRuntime[_ParameterComputeLayout]
+        | _ConcatRedistributionRuntime[_ParameterComputeLayout]
+    )
     _param_groups_frozen: bool
+    _all_to_all: Literal["default", "ragged"]
+    _runtime: Literal["default", "concat"]
 
     def __init__(
         self,
@@ -242,7 +265,19 @@ class DistMuon(Optimizer):
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
         ns_device: Literal["accelerator"] | None = None,
+        all_to_all: Literal["default", "ragged"] = "default",
+        runtime: Literal["default", "concat"] = "default",
     ) -> None:
+        if all_to_all not in ("default", "ragged"):
+            raise ValueError(
+                f"all_to_all must be 'default' or 'ragged', got {all_to_all!r}"
+            )
+        if runtime not in ("default", "concat"):
+            raise ValueError(f"runtime must be 'default' or 'concat', got {runtime!r}")
+        if (runtime == "concat") != (all_to_all == "ragged"):
+            raise ValueError("runtime='concat' requires all_to_all='ragged' and vice versa")
+        self._all_to_all = all_to_all
+        self._runtime = runtime
         self._ns_device = self._resolve_ns_device(ns_device)
         defaults = {
             "lr": lr,
@@ -415,6 +450,9 @@ class DistMuon(Optimizer):
                 ns_steps_by_group=ns_steps_by_group,
             ),
             get_compute_dtype=lambda item: item.compute_dtype,
+            ragged_alignment=(
+                RAGGED_ALIGNMENT if self._all_to_all == "ragged" else None
+            ),
         )
 
         def build_views(
