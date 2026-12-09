@@ -12,6 +12,7 @@ from torchtitan.config.configs import ParallelismConfig, TrainingConfig
 from torchtitan.config.override import derive
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
+from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
 from torchtitan.experiments.tpu.graph_trainer.config import (
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
@@ -36,6 +37,9 @@ from torchtitan.models.common.moe import TokenChoiceTopKRouter
 from torchtitan.models.kimi_k3.moe import KimiLatentMoE
 
 _OVERRIDES = "torchtitan.experiments.tpu.kimi_k3"
+_FUSED_LOSS_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.fused_loss.fused_loss_lm_head"
+)
 
 
 def graph_trainer_kimi_k3_tiny() -> TpuGraphTrainer.Config:
@@ -147,7 +151,8 @@ _K3_FULL93_LIBTPU_FLAGS = tpu_flags.merge_flags(
 def graph_trainer_kimi_k3_full93_e896() -> TpuGraphTrainer.Config:
   """``Kimi-K3`` (full-depth K3, 56 experts per core on EP16) with host
   offload of the saved layer boundaries, EP token chunking, the fused TPU
-  attention residual, bf16 AdamW moments and a per-layer graph split.
+  attention residual, bf16 AdamW moments, a per-layer graph split and the
+  fused Pallas cross entropy.
 
   Four packed 4096-token rows (16,384 tokens) per data-parallel rank and
   microbatch: 16.78M tokens per step at 1024 ranks. Forced balanced routing and Ring-of-Experts at
@@ -206,4 +211,9 @@ def graph_trainer_kimi_k3_full93_e896() -> TpuGraphTrainer.Config:
       backward_layers_per_executable=1,
       cpu_offload_prefetch_executables=1,
   )
+  # Fused Pallas linear + cross entropy: never materializes the logits or the
+  # fp32 log-softmax (f32[16384, 163840], 10 GiB per core at 16,384 tokens).
+  # The loss and its pre-construction LM-head override go together.
+  cfg.loss = PallasCrossEntropyLoss.Config()
+  cfg.override.imports.append(_FUSED_LOSS_OVERRIDE)
   return cfg
