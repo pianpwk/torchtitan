@@ -2,6 +2,8 @@
 
 import dataclasses
 
+import torch
+from torch.distributed.tensor import Shard
 from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.metrics import MetricsProcessor
@@ -11,6 +13,12 @@ from torchtitan.components.validate import Validator
 from torchtitan.config.configs import ParallelismConfig, TrainingConfig
 from torchtitan.config.override import derive
 from torchtitan.distributed.activation_checkpoint import FullAC
+from torchtitan.distributed.flex_shard import (
+    BlockShard,
+    BucketConfig,
+    ComputeLayout,
+    Owned,
+)
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
 from torchtitan.experiments.tpu.graph_trainer.config import (
@@ -192,3 +200,137 @@ def graph_trainer_kimi_k3_full93_e896() -> TpuGraphTrainer.Config:
   cfg.loss = PallasCrossEntropyLoss.Config()
   cfg.override.imports.append(_FUSED_LOSS_OVERRIDE)
   return cfg
+
+
+# Muon matrices by raw parameter name; every other parameter goes to AdamW:
+# embedding, LM head, norms, KDA's A_log / dt_bias / short convolutions, the
+# per-head scalar matrices of KDA's ``beta`` and the single-row attention
+# residual projections (Newton-Schulz would only rescale those).
+_K3_MUON_PATTERN = (
+    r"(?:^|\.)(?:"
+    r"delta_attention\.(?:q_proj|k_proj|v_proj|forget_a|forget_b|output_gate"
+    r"|output_proj)\.weight"
+    r"|attention\.(?:wq_a|wq_b|wkv_a|wkv_b|gate|wo)\.weight"
+    r"|feed_forward\.w[123]\.weight"
+    r"|moe\.(?:router\.gate|shared_experts\.w[123]|routed_down|routed_up)"
+    r"\.weight"
+    r"|moe\.routed_experts\.inner_experts\.w[123]_E[DF][DF]"
+    r")$"
+)
+
+
+def _k3_dist_muon_layouts_and_buckets(
+    model_config,
+) -> tuple[dict[str, ComputeLayout], tuple[BucketConfig, ...]]:
+  """DistMuon compute layout of every K3 Muon matrix, and DistMuon's buckets.
+
+  Dense matrices are stored on ``fsdp``, routed experts on ``efsdp`` x ``ep``.
+  KDA and MLA matrices are split per head, routed experts per expert, and
+  everything else is computed whole by one owner.
+
+  Dense buckets hold one parameter type across all layers. A bucket finishes
+  only when its slowest owner does: bucketing by layer pair would put a whole
+  output projection (one owner) next to hundreds of small per-head jobs in
+  every bucket. Routed experts are bucketed per pair of MoE layers, with
+  contiguous owners.
+  """
+  kda = next(l.delta_attention for l in model_config.layers if l.delta_attention)
+  mla = next(l.attention for l in model_config.layers if l.attention)
+  owned = ComputeLayout(
+      shardings_by_mesh_axis={"fsdp": Owned()}, compute_dtype=torch.bfloat16
+  )
+  kda_head = ComputeLayout(
+      shardings_by_mesh_axis={
+          "fsdp": BlockShard(dim=0, block_sizes=(kda.head_dim,))
+      },
+      compute_dtype=torch.bfloat16,
+  )
+  mla_q_head = ComputeLayout(
+      shardings_by_mesh_axis={
+          "fsdp": BlockShard(
+              dim=0, block_sizes=(mla.qk_nope_head_dim, mla.qk_rope_head_dim)
+          )
+      },
+      compute_dtype=torch.bfloat16,
+  )
+  mla_kv_head = ComputeLayout(
+      shardings_by_mesh_axis={
+          "fsdp": BlockShard(
+              dim=0, block_sizes=(mla.qk_nope_head_dim, mla.v_head_dim)
+          )
+      },
+      compute_dtype=torch.bfloat16,
+  )
+  mla_v_head = ComputeLayout(
+      shardings_by_mesh_axis={
+          "fsdp": BlockShard(dim=0, block_sizes=(mla.v_head_dim,))
+      },
+      compute_dtype=torch.bfloat16,
+  )
+  per_expert = ComputeLayout(
+      shardings_by_mesh_axis={"efsdp": Shard(0), "ep": Shard(0)},
+      shard_order_by_tensor_dim={0: ("ep", "efsdp")},
+      compute_dtype=torch.bfloat16,
+  )
+
+  # Parameter name within a layer -> (compute layout, dense bucket). Routed
+  # experts have no dense bucket; they are bucketed per MoE layer pair below.
+  layer_params = {
+      "delta_attention.q_proj.weight": (kda_head, "head_q"),
+      "delta_attention.k_proj.weight": (kda_head, "head_k"),
+      "delta_attention.v_proj.weight": (kda_head, "head_v"),
+      "delta_attention.forget_a.weight": (owned, "lora_down"),
+      "delta_attention.forget_b.weight": (kda_head, "head_small"),
+      "delta_attention.output_gate.weight": (kda_head, "head_gate"),
+      "delta_attention.output_proj.weight": (owned, "o_proj"),
+      "attention.wq_a.weight": (owned, "lora_down"),
+      "attention.wq_b.weight": (mla_q_head, "head_small"),
+      # Owned, not per head: it is stored Shard(1) (dim-1 FSDP) at K3 widths,
+      # and Owned needs no Shard(1) -> BlockShard transition.
+      "attention.wkv_a.weight": (owned, "lora_down"),
+      "attention.wkv_b.weight": (mla_kv_head, "head_small"),
+      "attention.gate.weight": (mla_v_head, "head_gate"),
+      "attention.wo.weight": (owned, "o_proj"),
+      "feed_forward.w1.weight": (owned, "dense_ffn"),
+      "feed_forward.w2.weight": (owned, "dense_ffn"),
+      "feed_forward.w3.weight": (owned, "dense_ffn"),
+      "moe.router.gate.weight": (owned, "router"),
+      "moe.routed_down.weight": (owned, "latent"),
+      "moe.routed_up.weight": (owned, "latent"),
+      "moe.shared_experts.w1.weight": (owned, "shared_w13"),
+      "moe.shared_experts.w3.weight": (owned, "shared_w13"),
+      "moe.shared_experts.w2.weight": (owned, "shared_w2"),
+      # TpuGroupedExperts' kernel-native (transposed) names.
+      "moe.routed_experts.inner_experts.w1_EDF": (per_expert, None),
+      "moe.routed_experts.inner_experts.w2_EFD": (per_expert, None),
+      "moe.routed_experts.inner_experts.w3_EDF": (per_expert, None),
+  }
+
+  layouts = {}
+  for layer_id, layer in enumerate(model_config.layers):
+    for name, (layout, _bucket) in layer_params.items():
+      # The leading name is the layer's submodule, e.g. ``moe``.
+      if getattr(layer, name.split(".")[0]) is not None:
+        layouts[f"layers.{layer_id}.{name}"] = layout
+
+  patterns_by_bucket: dict[str, list[str]] = {}
+  for name, (_layout, bucket) in layer_params.items():
+    if bucket is not None:
+      patterns_by_bucket.setdefault(bucket, []).append(f"layers.*.{name}")
+  buckets = [
+      BucketConfig(name=bucket, patterns=tuple(patterns))
+      for bucket, patterns in patterns_by_bucket.items()
+  ]
+  moe_layer_ids = [i for i, l in enumerate(model_config.layers) if l.moe]
+  for i in range(0, len(moe_layer_ids), 2):
+    pair = moe_layer_ids[i : i + 2]
+    buckets.append(
+        BucketConfig(
+            name=f"layers.{'-'.join(map(str, pair))}.routed-experts",
+            patterns=tuple(
+                f"layers.{layer_id}.moe.routed_experts.*" for layer_id in pair
+            ),
+            owner_assignment="contiguous",
+        )
+    )
+  return layouts, tuple(buckets)
