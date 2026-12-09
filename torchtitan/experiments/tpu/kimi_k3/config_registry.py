@@ -1,6 +1,7 @@
 """TPU recipes for Kimi K3 (text only) on the TPU GraphTrainer."""
 
 import dataclasses
+import os
 
 import torch
 from torch.distributed.tensor import Shard
@@ -36,6 +37,7 @@ from torchtitan.experiments.tpu.graph_trainer.kimi_k3 import (
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
 )
+from torchtitan.experiments.tpu.kimi_k3 import _quantile_balanced
 from torchtitan.experiments.tpu.kimi_k3 import model_registry
 from torchtitan.experiments.tpu.kimi_k3.attention_residual import (
     use_tpu_attention_residual,
@@ -443,6 +445,34 @@ def graph_trainer_kimi_k3_dist_muon() -> TpuGraphTrainer.Config:
           load_balance_coeff=None,
           router=derive(layer.moe.router, TokenChoiceTopKRouter.Config),
       )
+  cfg.compile.memory_policy = "full_and_offload"
+  cfg.optimizer = _k3_dist_muon_optimizer(cfg.model_spec.model)
+  return cfg
+
+
+def graph_trainer_kimi_k3_dist_muon_routed() -> TpuGraphTrainer.Config:
+  """``graph_trainer_kimi_k3_dist_muon`` with learned routing: a training
+  recipe rather than a throughput one.
+
+  Every LatentMoE layer keeps the flavor's quantile-balanced sigmoid router,
+  whose expert bias the K3 model spec updates before each optimizer step
+  (``register_moe_quantile_balancing_hook`` hangs off the optimizer
+  container, so it runs the same under DistMuon as under AdamW). Routing is
+  not forced. Ring-of-Experts keeps a capacity factor, from the environment
+  variable ``K3_EP_CF`` (default 1.25; ``none`` is drop-free); the trainer
+  logs dropped routes per step whenever the capacity is bounded.
+  """
+  cfg = _graph_trainer_kimi_k3_benchmark("Kimi-K3", kda_override=_FUSED_KDA)
+  cfg.model_spec.model = _quantile_balanced(cfg.model_spec.model)
+  cf = os.environ.get("K3_EP_CF", "1.25")
+  cf = None if cf == "none" else float(cf)
+  cfg.override.imports = [
+      (imp[0], {**imp[1], "ep_capacity_factor": cf})
+      if isinstance(imp, tuple) and imp[0].endswith(".tpu_latent_moe")
+      else imp
+      for imp in cfg.override.imports
+  ]
+  cfg.debug.moe_force_load_balance = False
   cfg.compile.memory_policy = "full_and_offload"
   cfg.optimizer = _k3_dist_muon_optimizer(cfg.model_spec.model)
   return cfg
