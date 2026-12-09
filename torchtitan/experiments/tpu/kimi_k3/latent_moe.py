@@ -110,6 +110,7 @@ def tpu_latent_moe(
               fuse_route_score_backward=True,
               ep_transport="ring_of_experts",
               ep_capacity_factor=ep_capacity_factor,
+              roe_3d_tokens=True,
           ),
       ),
   )
