@@ -1144,7 +1144,12 @@ def _resolve_muon_redistribution_plans(
             )
             for layout in context.items
         )
-        compute_regions, cumulative_loads = _assign_balanced_compute_regions(
+        assign_compute_regions = (
+            _assign_contiguous_compute_regions
+            if context.owner_assignment == "contiguous"
+            else _assign_balanced_compute_regions
+        )
+        compute_regions, cumulative_loads = assign_compute_regions(
             context.items,
             domains,
             group=context.group,
@@ -1330,6 +1335,69 @@ def _assign_balanced_compute_regions(
             for regions in assignments
         ),
         tuple(updated_cumulative_loads),
+    )
+
+
+def _assign_contiguous_compute_regions(
+    compute_layouts: Sequence[_ParameterComputeLayout],
+    domains: Sequence[_DTensorStorageDomain | None],
+    *,
+    group: _RedistributionGroup,
+    cumulative_loads: Sequence[int],
+    ns_steps_by_group: Sequence[int],
+) -> tuple[tuple[tuple[_ComputeRegionMapping, ...], ...], tuple[int, ...]]:
+    """Give each participant one contiguous range of a bucket's compute chunks.
+
+    Chunks are taken in (FQN, chunk index) order and split into one range per
+    participant, sizes differing by at most one. Cost does not affect the
+    assignment; loads are still accumulated for later balanced buckets.
+    """
+    participants = group.participants
+    num_participants = len(participants)
+    position_of = {
+        participant: position for position, participant in enumerate(participants)
+    }
+    loads = list(cumulative_loads)
+    chunks = []
+    for index, (layout, domain) in enumerate(
+        zip(compute_layouts, domains, strict=True)
+    ):
+        ns_steps = ns_steps_by_group[layout.group_index]
+        if layout.storage_is_compute_ready:
+            for participant, cost in _compute_ready_costs(
+                layout, participants, ns_steps
+            ).items():
+                loads[position_of[participant]] += cost
+            continue
+        assert domain is not None
+        logical_shape, _storage_regions = domain
+        for region in _compute_chunk_regions(
+            layout.compute_sharding,
+            logical_shape,
+            num_participants=num_participants,
+        ):
+            if not region.numel:
+                continue
+            cost = sum(
+                _estimate_muon_compute_cost(view.shape, ns_steps)
+                for view in _matrix_batch_views_for_regions(
+                    layout.compute_sharding, (region,)
+                )
+            )
+            chunks.append((layout.fqn, index, region, cost))
+
+    assignments: list[list[_ComputeRegionMapping]] = [[] for _layout in compute_layouts]
+    chunks.sort(key=lambda chunk: chunk[0])
+    for chunk_index, (_fqn, index, region, cost) in enumerate(chunks):
+        position = chunk_index * num_participants // len(chunks)
+        assignments[index].append((participants[position], region))
+        loads[position] += cost
+    return (
+        tuple(
+            tuple(sorted(regions, key=lambda entry: entry[1].offsets))
+            for regions in assignments
+        ),
+        tuple(loads),
     )
 
 
